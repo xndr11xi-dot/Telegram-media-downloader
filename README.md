@@ -33,12 +33,32 @@ python main.py
 ```
 
 When updating an existing installation, install the requirements again using the
-same Python environment that launches the app, then restart it. Requirements now
-include `cryptg`, which Telethon automatically uses for native cryptography.
-The compatible version is selected for your Python version (Python 3.8–3.10 uses
-the 0.5 series). A platform without a compatible wheel may need build tools.
-Activity → Log reports the actual transfer backend: cryptg, OpenSSL, or Python
-fallback. Existing installations without cryptg still run using Telethon's fallback.
+same Python environment that launches the app, then restart it. The standard
+requirements do not require `cryptg` or a Rust compiler.
+
+### Optional native acceleration
+
+Telethon automatically uses `cryptg` when available. Install it separately in the
+same Python environment used to launch the app:
+
+```bash
+python -m pip install --upgrade pip
+python -m pip install --only-binary=:all: "cryptg>=0.5.2,<0.7"
+```
+
+The second command only uses prebuilt packages; it never compiles source or
+requires Rust. If it reports No matching distribution found, skip this optional
+step and launch the app normally. Package availability depends on the Python
+version, the architecture of the running Python and the macOS version. Upgrading
+pip may help it recognize compatible wheels, but cannot supply a missing wheel.
+Do not remove the binary-only option to fix that error: a source build requires
+a separate Rust/compiler toolchain. [pip's binary-only option](https://pip.pypa.io/en/stable/cli/pip_install/#cmdoption-only-binary)
+documents this behavior.
+
+Restart the app after a successful optional installation. Activity → Log reports
+the actual transfer backend: cryptg, OpenSSL, or Python fallback. Without cryptg,
+Telethon uses OpenSSL if available, otherwise Python. Downloading, sync and the
+rolling speed display continue to work with either fallback.
 
 ## Getting API Credentials
 
@@ -159,8 +179,10 @@ throughput. [Telethon recommends cryptg](https://docs.telethon.dev/en/stable/qui
 media speed limits, but the connection, drive and transfer implementation can
 still limit throughput. The app parallelizes files, not chunks within one file.
 
-To compare on macOS, launch the updated app after installing requirements, open
-Activity → Log and confirm the transfer acceleration line. Choose a few large
+To compare on macOS, launch the updated app after installing requirements and, if
+available, the optional accelerator. Open Activity → Log and check the transfer
+acceleration line; cryptg (native) confirms the optional package is active,
+while OpenSSL (native) identifies Telethon's native fallback. Choose a few large
 videos, an empty destination with sufficient free space, and 4 parallel downloads.
 Watch Activity → Transfer for at least 20–30 seconds; Combined should settle after
 its first three seconds. Repeat with 7 or 8 in another empty destination, keeping

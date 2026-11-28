@@ -504,7 +504,7 @@ class TelegramDownloader:
         backend = transfer_crypto_backend()
         record_issue('transfer_engine_ready', level='INFO', crypto_backend=backend)
         acceleration = {"cryptg": "cryptg (native)", "libssl": "OpenSSL (native)",
-                        "python": "Python fallback · reinstall requirements for native acceleration"}
+                        "python": "Python fallback · Optional native acceleration is unavailable"}
         on_log(f"Transfer acceleration: {acceleration[backend]}")
         if cutoff_date is not None:
             relation = "on or after" if reverse else "on or before"
