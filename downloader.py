@@ -1,4 +1,5 @@
 from telethon import TelegramClient, utils
+from telethon.crypto import aes
 from telethon.errors import FloodWaitError
 from telethon.tl.functions.messages import GetDiscussionMessageRequest
 try:
@@ -22,6 +23,7 @@ import hashlib
 import re
 import tempfile
 import time
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from local_data import read_json, write_json
 from diagnostics import record_issue
@@ -205,9 +207,49 @@ class _TransferCancelled(Exception):
     pass
 
 
+def transfer_crypto_backend():
+    if aes.cryptg is not None:
+        return "cryptg"
+    return "libssl" if aes.libssl.decrypt_ige is not None else "python"
+
+
+class _TransferRate:
+    """Recent received bytes across files and attempts, including completed files."""
+    def __init__(self):
+        self.samples = deque()
+        self.received = 0
+        self.started = time.monotonic()
+        self.blocked = False
+
+    def set_blocked(self, blocked):
+        if blocked != self.blocked:
+            self.samples.clear()
+            self.received = 0
+            self.started = time.monotonic()
+            self.blocked = blocked
+
+    def _expire(self, now):
+        while self.samples and self.samples[0][0] <= now - 3.0:
+            self.received -= self.samples.popleft()[1]
+
+    def add(self, size):
+        if self.blocked or size <= 0:
+            return
+        now = time.monotonic()
+        self._expire(now)
+        self.samples.append((now, size))
+        self.received += size
+
+    def speed(self):
+        now = time.monotonic()
+        self._expire(now)
+        elapsed = min(3.0, max(0.0, now - self.started))
+        return self.received / elapsed if elapsed > 0 and not self.blocked else 0.0
+
+
 class _FileTransfer:
     """Per-attempt byte progress, throttled to keep the UI responsive."""
-    def __init__(self, downloader, filename, attempt, emit):
+    def __init__(self, downloader, filename, attempt, emit, on_bytes=None):
         self.downloader = downloader
         self.filename = filename
         self.attempt = attempt
@@ -217,6 +259,14 @@ class _FileTransfer:
         self.paused_seconds = 0.0
         self.received = 0
         self.total = None
+        self.on_bytes = on_bytes
+
+    def set_progress(self, received, total):
+        received = max(0, int(received))
+        if self.on_bytes is not None:
+            self.on_bytes(max(0, received - self.received))
+        self.received = received
+        self.total = int(total) if total is not None and total > 0 else None
 
     def report(self, state, force=False):
         now = time.monotonic()
@@ -232,8 +282,7 @@ class _FileTransfer:
                   total=self.total, speed=speed, eta=eta, attempt=self.attempt)
 
     async def update(self, received, total):
-        self.received = max(0, int(received))
-        self.total = int(total) if total is not None and total > 0 else None
+        self.set_progress(received, total)
         if self.downloader.paused and not self.downloader.cancelled:
             self.report("paused", force=True)
             paused_at = time.monotonic()
@@ -403,9 +452,18 @@ class TelegramDownloader:
         pending = set()
         reserved = set()
         active = {}
+        transfer_rate = _TransferRate()
         cooldown_until = 0.0
         storage_errno = None
         scan_task = None
+
+        def rate_blocked():
+            return (self.paused or self.cancelled or storage_errno is not None
+                    or time.monotonic() < cooldown_until)
+
+        def received_bytes(size):
+            transfer_rate.set_blocked(rate_blocked())
+            transfer_rate.add(size)
 
         def notify(state, **details):
             nonlocal last_skip_report
@@ -416,10 +474,8 @@ class TelegramDownloader:
                 if now - last_skip_report < 0.25:
                     return
                 last_skip_report = now
-            aggregate = sum(item.get("speed", 0) for item in active.values()
-                            if item.get("state") == "downloading")
-            if self.paused or self.cancelled or storage_errno is not None or time.monotonic() < cooldown_until:
-                aggregate = 0.0
+            transfer_rate.set_blocked(rate_blocked() or state.startswith("scope_"))
+            aggregate = transfer_rate.speed()
             on_transfer(dict(state=state, downloaded=count, skipped=skipped,
                              limit=file_limit, active=len(active), parallel_limit=parallel_downloads,
                              aggregate_speed=aggregate, **details))
@@ -445,6 +501,11 @@ class TelegramDownloader:
 
         direction = "Oldest → Newest" if reverse else "Newest → Oldest"
         on_log(f"📅 Order: {direction}")
+        backend = transfer_crypto_backend()
+        record_issue('transfer_engine_ready', level='INFO', crypto_backend=backend)
+        acceleration = {"cryptg": "cryptg (native)", "libssl": "OpenSSL (native)",
+                        "python": "Python fallback · reinstall requirements for native acceleration"}
+        on_log(f"Transfer acceleration: {acceleration[backend]}")
         if cutoff_date is not None:
             relation = "on or after" if reverse else "on or before"
             on_log(f"Message dates {relation} {cutoff_date.isoformat()} (UTC).")
@@ -523,11 +584,22 @@ class TelegramDownloader:
         async def watch_cancel():
             # A timer keeps cancellation responsive even if a network read stalls.
             tick = asyncio.Event()
+            last_rate_report = time.monotonic()
+            report_rate = on_transfer is not None
             while True:
                 if self.cancelled or storage_errno is not None:
                     for task in pending:
                         task.cancel()
                     return
+                now = time.monotonic()
+                if report_rate and now - last_rate_report >= 0.25:
+                    try:
+                        notify("rate_update")
+                    except Exception as error:
+                        # A failed UI refresh must not disable cancellation monitoring.
+                        record_issue('worker_failed', error)
+                        report_rate = False
+                    last_rate_report = now
                 try:
                     await asyncio.wait_for(tick.wait(), timeout=0.1)
                 except asyncio.TimeoutError:
@@ -563,7 +635,7 @@ class TelegramDownloader:
                 if not await ready():
                     break
                 temporary = None
-                transfer = _FileTransfer(self, filename, attempt + 1, emit_file)
+                transfer = _FileTransfer(self, filename, attempt + 1, emit_file, received_bytes)
                 transfer.report("starting", force=True)
                 async def progress(received, total):
                     await transfer.update(received, total)
@@ -577,8 +649,7 @@ class TelegramDownloader:
                         else:
                             path = await message.download_media(file=output)
                         if path:
-                            transfer.received = output.tell()
-                            transfer.total = transfer.received
+                            transfer.set_progress(output.tell(), output.tell())
                     if not path:
                         raise RuntimeError("Telegram returned no media")
                     if not await ready():

@@ -32,6 +32,14 @@ pip install -r requirements.txt
 python main.py
 ```
 
+When updating an existing installation, install the requirements again using the
+same Python environment that launches the app, then restart it. Requirements now
+include `cryptg`, which Telethon automatically uses for native cryptography.
+The compatible version is selected for your Python version (Python 3.8–3.10 uses
+the 0.5 series). A platform without a compatible wheel may need build tools.
+Activity → Log reports the actual transfer backend: cryptg, OpenSSL, or Python
+fallback. Existing installations without cryptg still run using Telethon's fallback.
+
 ## Getting API Credentials
 
 1. Go to [my.telegram.org](https://my.telegram.org/apps)
@@ -134,11 +142,33 @@ discussions are read. Existing and already queued files are skipped. The previou
 one-second wait after every successful file has been removed.
 
 Activity shows the latest file's bytes, progress and ETA plus the number of active
-files and their combined average speed. These are file-level estimates, not an ETA
-for the whole channel. Pause applies to all transfers; Cancel stops active transfers
+files and **Combined** speed. Combined measures received media bytes over a rolling
+three-second window across all files, including recently completed files and bytes
+received again during retries. It updates during network stalls and clears while
+paused, waiting for Telegram, cancelled or finished. It is application throughput,
+not total network traffic. The individual file's average speed and ETA still cover
+the current attempt; there is no ETA for the whole channel.
+Pause applies to all transfers; Cancel stops active transfers
 and removes their partial files. Sync advances only after the relevant history
 scan and transfers succeed. Completed discussions can save their own checkpoint
 while another discussion is still downloading or has failed.
+
+Native cryptography can reduce CPU overhead; it cannot guarantee higher network
+throughput. [Telethon recommends cryptg](https://docs.telethon.dev/en/stable/quick-references/faq.html#file-download-is-slow-or-sending-files-takes-too-long).
+[Telegram Premium](https://telegram.org/faq_premium?setln=en) removes account-side
+media speed limits, but the connection, drive and transfer implementation can
+still limit throughput. The app parallelizes files, not chunks within one file.
+
+To compare on macOS, launch the updated app after installing requirements, open
+Activity → Log and confirm the transfer acceleration line. Choose a few large
+videos, an empty destination with sufficient free space, and 4 parallel downloads.
+Watch Activity → Transfer for at least 20–30 seconds; Combined should settle after
+its first three seconds. Repeat with 7 or 8 in another empty destination, keeping
+the source and filters the same. For an official-client comparison, download the
+same large video in Telegram separately. Pause should show zero immediately;
+resume should build a fresh rolling rate. Cancel and retry should preserve saved
+files, remove partial files and retain unfinished sync. Topic, discussion and
+regular-channel selection behavior is unchanged.
 
 Telegram-requested waits reported by file transfers pause new starts and retries
 for the requested duration; Activity reports Waiting for Telegram. Cancel also

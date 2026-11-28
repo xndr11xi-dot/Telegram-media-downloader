@@ -1157,6 +1157,8 @@ class App(ctk.CTk):
 
     def _render_transfer(self, details):
         previous = self._last_transfer
+        if details.get("state") == "rate_update":
+            details = {**previous, **details, "state": previous.get("state", "scanning")}
         self._last_transfer = details
         downloaded = details.get("downloaded", previous.get("downloaded", 0))
         skipped = details.get("skipped", previous.get("skipped", 0))
