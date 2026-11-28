@@ -46,8 +46,23 @@ python -m pip install --upgrade pip
 python -m pip install --only-binary=:all: "cryptg>=0.5.2,<0.7"
 ```
 
-The second command only uses prebuilt packages; it never compiles source or
-requires Rust. If it reports No matching distribution found, skip this optional
+For **macOS with Python 3.11 running in Intel (`x86_64`) mode**, use the available
+older prebuilt version instead:
+
+```bash
+python -m pip install --only-binary=:all: "cryptg==0.4.0"
+```
+
+This version has been manually confirmed to load with the app on that setup.
+The architecture of the running Python matters, including when an Apple Silicon
+Mac runs Intel Python through Rosetta. Check the Python version and mode with:
+
+```bash
+python -c "import platform; print(platform.python_version(), platform.machine())"
+```
+
+The `--only-binary=:all:` option uses prebuilt packages; it never compiles source
+or requires Rust. If the matching command reports No matching distribution found, skip this optional
 step and launch the app normally. Package availability depends on the Python
 version, the architecture of the running Python and the macOS version. Upgrading
 pip may help it recognize compatible wheels, but cannot supply a missing wheel.
