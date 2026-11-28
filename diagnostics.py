@@ -36,6 +36,7 @@ EVENTS = {
     'local_json_invalid', 'local_json_wrong_type', 'download_started',
     'download_finished', 'download_paused', 'download_resumed', 'download_cancelled',
     'diagnostics_open_failed', 'diagnostic_state_failed', 'unclassified_issue',
+    'download_storage_full', 'partial_cleanup_failed', 'transfer_engine_ready',
 }
 _manager = None
 
@@ -136,6 +137,8 @@ def _safe_record(event, error=None, tb=None, **details):
         entry['active_job'] = details['active_job']
     if details.get('result') in ('complete', 'incomplete', 'cancelled', 'failed'):
         entry['result'] = details['result']
+    if details.get('crypto_backend') in ('cryptg', 'libssl', 'python'):
+        entry['crypto_backend'] = details['crypto_backend']
     return entry
 
 

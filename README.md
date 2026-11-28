@@ -8,7 +8,7 @@ A privacy-focused desktop app to bulk download media from your Telegram channels
 - Search forum topics and select one or more with checkboxes
 - 🗂 Combine file type checkboxes — Photos, Videos, Audio, PDF, Word, Excel, ZIP, or any custom extension
 - 🔢 Choose Last 10, 20, 50, 100, All, or a custom limit
-- ⚡ Download 1–4 files at once with a remembered parallel-download setting
+- ⚡ Download 1–16 files at once with a remembered parallel-download setting
 - 📅 Choose download order — Newest first or Oldest first
 - 📁 Browse and select your download folder
 - ⏸ Pause, resume, and cancel downloads anytime
@@ -31,6 +31,49 @@ cd Telegram-media-downloader
 pip install -r requirements.txt
 python main.py
 ```
+
+When updating an existing installation, install the requirements again using the
+same Python environment that launches the app, then restart it. The standard
+requirements do not require `cryptg` or a Rust compiler.
+
+### Optional native acceleration
+
+Telethon automatically uses `cryptg` when available. Install it separately in the
+same Python environment used to launch the app:
+
+```bash
+python -m pip install --upgrade pip
+python -m pip install --only-binary=:all: "cryptg>=0.5.2,<0.7"
+```
+
+For **macOS with Python 3.11 running in Intel (`x86_64`) mode**, use the available
+older prebuilt version instead:
+
+```bash
+python -m pip install --only-binary=:all: "cryptg==0.4.0"
+```
+
+This version has been manually confirmed to load with the app on that setup.
+The architecture of the running Python matters, including when an Apple Silicon
+Mac runs Intel Python through Rosetta. Check the Python version and mode with:
+
+```bash
+python -c "import platform; print(platform.python_version(), platform.machine())"
+```
+
+The `--only-binary=:all:` option uses prebuilt packages; it never compiles source
+or requires Rust. If the matching command reports No matching distribution found, skip this optional
+step and launch the app normally. Package availability depends on the Python
+version, the architecture of the running Python and the macOS version. Upgrading
+pip may help it recognize compatible wheels, but cannot supply a missing wheel.
+Do not remove the binary-only option to fix that error: a source build requires
+a separate Rust/compiler toolchain. [pip's binary-only option](https://pip.pypa.io/en/stable/cli/pip_install/#cmdoption-only-binary)
+documents this behavior.
+
+Restart the app after a successful optional installation. Activity → Log reports
+the actual transfer backend: cryptg, OpenSSL, or Python fallback. Without cryptg,
+Telethon uses OpenSSL if available, otherwise Python. Downloading, sync and the
+rolling speed display continue to work with either fallback.
 
 ## Getting API Credentials
 
@@ -116,10 +159,15 @@ Start / Pause / Cancel controls stay available at the bottom.
 ## Parallel downloads
 
 Choose **Parallel downloads** in Download settings. The default is **2** files at
-once; choose **1** for sequential transfers or **3–4** for more overlap. The app
+once; choose **1** for sequential transfers or up to **16** for more overlap. The app
 remembers the selection and locks it while a run is active. Parallelism is across
 files, using the same Telegram connection and download quality. It does not split
 one file into multiple downloads or create extra sessions.
+
+The maximum is an application guard, not a published Telegram concurrency limit.
+Higher values share the same bandwidth, CPU and destination drive and can lead
+to more Telegram-requested waits. Compare the combined speed at different values
+to choose a setting for your connection; a higher count does not ensure higher speed.
 
 The queue selects files in the chosen order, but parallel files can finish in a
 different order. Each topic retains its own limit. Pending transfers reserve file
@@ -129,15 +177,49 @@ discussions are read. Existing and already queued files are skipped. The previou
 one-second wait after every successful file has been removed.
 
 Activity shows the latest file's bytes, progress and ETA plus the number of active
-files and their combined average speed. These are file-level estimates, not an ETA
-for the whole channel. Pause applies to all transfers; Cancel stops active transfers
+files and **Combined** speed. Combined measures received media bytes over a rolling
+three-second window across all files, including recently completed files and bytes
+received again during retries. It updates during network stalls and clears while
+paused, waiting for Telegram, cancelled or finished. It is application throughput,
+not total network traffic. The individual file's average speed and ETA still cover
+the current attempt; there is no ETA for the whole channel.
+Pause applies to all transfers; Cancel stops active transfers
 and removes their partial files. Sync advances only after the relevant history
 scan and transfers succeed. Completed discussions can save their own checkpoint
 while another discussion is still downloading or has failed.
 
+Native cryptography can reduce CPU overhead; it cannot guarantee higher network
+throughput. [Telethon recommends cryptg](https://docs.telethon.dev/en/stable/quick-references/faq.html#file-download-is-slow-or-sending-files-takes-too-long).
+[Telegram Premium](https://telegram.org/faq_premium?setln=en) removes account-side
+media speed limits, but the connection, drive and transfer implementation can
+still limit throughput. The app parallelizes files, not chunks within one file.
+
+To compare on macOS, launch the updated app after installing requirements and, if
+available, the optional accelerator. Open Activity → Log and check the transfer
+acceleration line; cryptg (native) confirms the optional package is active,
+while OpenSSL (native) identifies Telethon's native fallback. Choose a few large
+videos, an empty destination with sufficient free space, and 4 parallel downloads.
+Watch Activity → Transfer for at least 20–30 seconds; Combined should settle after
+its first three seconds. Repeat with 7 or 8 in another empty destination, keeping
+the source and filters the same. For an official-client comparison, download the
+same large video in Telegram separately. Pause should show zero immediately;
+resume should build a fresh rolling rate. Cancel and retry should preserve saved
+files, remove partial files and retain unfinished sync. Topic, discussion and
+regular-channel selection behavior is unchanged.
+
 Telegram-requested waits reported by file transfers pause new starts and retries
 for the requested duration; Activity reports Waiting for Telegram. Cancel also
 interrupts these waits. Retryable errors retain the existing five-attempt limit.
+
+When storage is full (`ENOSPC`, errno 28 on macOS) or a storage quota is exhausted,
+the run stops immediately instead of retrying the same files. Other parallel
+transfers and outstanding discussion reads are cancelled, and remaining topics
+are not started. Activity displays a storage-specific message and clears speed.
+Completed files remain in place; unfinished scans retain their previous sync
+positions. Partial files are removed when the filesystem permits, with a warning
+if cleanup is blocked. Free space on the drive selected in Download folder, then
+retry the same scope. A sync reset is not required to recover the missing files.
+
 Speed depends on file sizes, connection, disk/CPU and Telegram's limits, so more
 parallel files do not guarantee faster downloads. See the
 [Telethon FAQ](https://docs.telethon.dev/en/stable/quick-references/faq.html#file-download-is-slow-or-sending-files-takes-too-long)
