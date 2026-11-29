@@ -140,7 +140,7 @@ restore automatically, including settings in the collapsed section.
 Drag the vertical dividers to set the width of each section. Widths and window
 size are saved automatically and restored on the next launch. Each section has
 a minimum width to keep controls accessible. Reset layout restores balanced
-section widths. At 1160 pixels or wider all three columns are visible. Medium windows keep the
+section widths and automatic Activity sizing. At 1160 pixels or wider all three columns are visible. Medium windows keep the
 sidebar and switch between Topics and Settings. Below 880 pixels, the Channels,
 Topics and Settings switch shows one panel at a time. Resizing preserves inputs.
 The app follows the system's light or dark appearance.
@@ -149,12 +149,26 @@ Login collapses after your channels load and can be reopened with Show login.
 Activity opens Downloads, Transfer, Log and History tabs above the footer. Downloads
 opens automatically when a run starts. Transfer shows the latest source and file,
 received/total bytes, file percentage, average transfer speed and estimated time
-remaining for that file. A compact summary stays in the footer when Activity is
-closed. Downloaded/skipped counts cover all selected topics. Unknown file sizes
+remaining for that file. The footer keeps downloaded/skipped counts, active-file
+count and combined speed; detailed file metrics stay in Activity. Downloaded/skipped counts cover all selected topics. Unknown file sizes
 show size unknown and no ETA. Speed is averaged over the current attempt,
 excluding paused time, and resets on retry. All mode scans without a known file
 total, so the main progress bar remains animated during scanning. Progress and the
 Start / Pause / Cancel controls stay available at the bottom.
+
+Activity has a bounded height so an empty table or long file/source names cannot
+take space away from the library panels. Empty Downloads views show a compact
+message. Drag the horizontal divider above Activity up or down to change its
+height; that preference is remembered. Resizing the window temporarily clamps the
+height to protect space for the channel/topic lists and controls. Reset layout
+returns to automatic sizing. Automatic sizing stays steady during a run and
+compacts the empty view after it finishes.
+
+On short windows, Activity can be temporarily hidden when login fields need the
+space; it returns when enough space is available. Opening Activity collapses
+login. Narrow windows put the footer buttons on their own row. Long source
+headings use a one-line ellipsis, while the selectors retain full names and IDs.
+Transfer details scroll within their tab, and settings hints follow the pane width.
 
 ## Live downloads and retry failed files
 
@@ -192,7 +206,11 @@ preferences, history or diagnostic logs.
 
 1. Launch this feature branch, log in and download a few small files with 2–4
    parallel downloads. Downloads should open automatically and show independent
-   rows. Resize between wide and narrow windows; use the table scrollbars.
+   rows. Try wide/short (1280×700), medium (960×760) and narrow (720×700) windows.
+   Channel/topic lists and footer controls should retain usable space. Use the
+   table scrollbars; an empty view should show a compact message. Drag the divider
+   above Activity, restart and confirm its height preference returns. Reset layout
+   should restore automatic sizing. Long source headings should not grow vertically.
 2. Pause and resume. All active rows should show zero speed/no ETA while paused,
    retain progress and resume normally. Completed rows should leave Active files.
 3. In a temporary test destination, use Custom number 1 and a small photo. After

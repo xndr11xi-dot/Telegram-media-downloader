@@ -62,6 +62,8 @@ class App(ctk.CTk):
         self._pane_weights = [1.0, 1.0, 1.0]
         self._split_weights = [1.0, 1.0]
         self._divider_drag = None
+        self._activity_height = None
+        self._activity_drag = None
         self._preferences_job = None
         self._restoring = True
         self._login_credentials = None
@@ -87,10 +89,10 @@ class App(ctk.CTk):
         surface = ("#ffffff", "#1b222c")
         sidebar = ("#f1f4f8", "#202a36")
 
-        account = ctk.CTkFrame(self, fg_color=surface)
+        account = self.account_panel = ctk.CTkFrame(self, fg_color=surface)
         account.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 6))
         account.grid_columnconfigure(0, weight=1)
-        heading = ctk.CTkFrame(account, fg_color="transparent")
+        heading = self.account_heading = ctk.CTkFrame(account, fg_color="transparent")
         heading.grid(row=0, column=0, sticky="ew", padx=14, pady=10)
         ctk.CTkLabel(heading, text="Telegram Media Downloader",
                      font=ctk.CTkFont(size=18, weight="bold")).pack(side="left")
@@ -136,6 +138,7 @@ class App(ctk.CTk):
         self._account_visible = True
 
         self.workspace = ctk.CTkFrame(self, fg_color="transparent")
+        self.workspace.grid_propagate(False)
         self.workspace.grid(row=1, column=0, sticky="nsew", padx=16, pady=6)
         self.workspace.grid_rowconfigure(1, weight=1)
         self.dividers = []
@@ -177,8 +180,10 @@ class App(ctk.CTk):
         self.topics_panel.grid_propagate(False)
         self.topics_panel.grid_columnconfigure(0, weight=1)
         self.topics_panel.grid_rowconfigure(4, weight=1)
-        self.source_title = ctk.CTkLabel(self.topics_panel, text="Your library", anchor="w",
-                                        font=ctk.CTkFont(size=20, weight="bold"), wraplength=300)
+        self._source_title_full = "Your library"
+        self._source_title_font = ctk.CTkFont(size=18, weight="bold")
+        self.source_title = ctk.CTkLabel(self.topics_panel, text=self._source_title_full, anchor="w",
+                                        font=self._source_title_font, height=28, wraplength=0)
         self.source_title.grid(row=0, column=0, sticky="ew", padx=18, pady=(16, 4))
         self.topic_var = ctk.StringVar(value="Choose a channel or group to get started.")
         self.topic_status = ctk.CTkLabel(self.topics_panel, textvariable=self.topic_var,
@@ -242,8 +247,9 @@ class App(ctk.CTk):
         self.parallel_menu = ctk.CTkOptionMenu(settings, values=list(PARALLEL_DOWNLOAD_VALUES),
                                               variable=self.parallel_downloads)
         self.parallel_menu.pack(fill="x", padx=12, pady=(2, 4))
-        ctk.CTkLabel(settings, text="Files at once · More files share your connection and drive",
-            wraplength=280, justify="left", anchor="w").pack(fill="x", padx=12, pady=(0, 6))
+        self.parallel_hint = ctk.CTkLabel(settings, text="Files at once · More files share your connection and drive",
+            wraplength=280, justify="left", anchor="w")
+        self.parallel_hint.pack(fill="x", padx=12, pady=(0, 6))
         ctk.CTkLabel(settings, text="Media types").pack(anchor="w", padx=12, pady=(8, 0))
         quick_row = ctk.CTkFrame(settings, fg_color="transparent")
         quick_row.pack(fill="x", padx=8)
@@ -307,46 +313,64 @@ class App(ctk.CTk):
         self.custom_ext.bind("<Key>", lambda e: self.media_checks["custom"].set(True))
         self._update_limit_controls()
 
-        self.activity = ctk.CTkFrame(self, fg_color=surface)
-        self.activity.grid(row=2, column=0, sticky="ew", padx=16, pady=4)
-        self.activity_tabs = ctk.CTkTabview(self.activity, height=190)
-        self.activity_tabs.pack(fill="x", padx=8, pady=6)
+        self.activity_divider = ctk.CTkFrame(self, height=6, corner_radius=0,
+            fg_color=("#d4dde7", "#3c495a"), cursor="sb_v_double_arrow")
+        self.activity_divider.grid(row=2, column=0, sticky="ew", padx=20)
+        self.activity_divider.bind("<ButtonPress-1>", self._begin_activity_resize)
+        self.activity_divider.bind("<B1-Motion>", self._resize_activity)
+        self.activity_divider.bind("<ButtonRelease-1>", self._end_activity_resize)
+        self.activity = ctk.CTkFrame(self, height=220, fg_color=surface)
+        self.activity.grid(row=3, column=0, sticky="nsew", padx=16, pady=(0, 4))
+        self.activity.pack_propagate(False)
+        self.activity_tabs = ctk.CTkTabview(self.activity, height=1, command=self._refresh_activity_layout)
+        self.activity_tabs.grid_propagate(False)
+        self.activity_tabs.pack(fill="both", expand=True, padx=8, pady=4)
         self.activity_tabs.add("Transfer")
         transfer_tab = self.activity_tabs.tab("Transfer")
-        self.transfer_scope = ctk.CTkLabel(transfer_tab, text="No active download", anchor="w")
+        transfer_tab.pack_propagate(False)
+        transfer_content = ctk.CTkScrollableFrame(transfer_tab, height=1, fg_color="transparent")
+        transfer_content.pack(fill="both", expand=True)
+        self.transfer_scope = ctk.CTkLabel(transfer_content, text="No active download", anchor="w")
         self.transfer_scope.pack(fill="x", padx=8)
-        self.transfer_file = ctk.CTkLabel(transfer_tab, text="Current file details appear here", anchor="w")
+        self.transfer_file = ctk.CTkLabel(transfer_content, text="Current file details appear here", anchor="w")
         self.transfer_file.pack(fill="x", padx=8)
-        self.file_progress = ctk.CTkProgressBar(transfer_tab)
+        self.file_progress = ctk.CTkProgressBar(transfer_content)
         self.file_progress.pack(fill="x", padx=8, pady=4)
         self.file_progress.set(0)
-        self.transfer_metrics = ctk.CTkLabel(transfer_tab, text="", anchor="w", justify="left")
+        self.transfer_metrics = ctk.CTkLabel(transfer_content, text="", anchor="w", justify="left")
         self.transfer_metrics.pack(fill="x", padx=8)
         self._last_transfer = {}
         self.activity_tabs.add("Downloads")
         downloads_tab = self.activity_tabs.tab("Downloads")
+        downloads_tab.grid_propagate(False)
+        downloads_tab.grid_columnconfigure(0, weight=1)
+        downloads_tab.grid_rowconfigure(2, weight=1)
         tools = ctk.CTkFrame(downloads_tab, fg_color="transparent")
-        tools.pack(fill="x", padx=4)
+        tools.grid(row=0, column=0, sticky="ew", padx=4)
+        tools.grid_columnconfigure(0, weight=1)
         self.downloads_view = ctk.CTkSegmentedButton(tools,
             values=["Active files", "Failed files"], command=lambda _value: self._refresh_download_rows())
-        self.downloads_view.pack(side="left")
+        self.downloads_view.grid(row=0, column=0, sticky="w")
         self.downloads_view.set("Active files")
-        self.retry_failed_btn = ctk.CTkButton(tools, text="Retry failed only", width=140,
+        download_actions = ctk.CTkFrame(tools, fg_color="transparent")
+        download_actions.grid(row=0, column=1, sticky="e")
+        self.retry_failed_btn = ctk.CTkButton(download_actions, text="Retry failed only", width=140,
             state="disabled", command=self.retry_failed_downloads)
         self.retry_failed_btn.pack(side="right", padx=(4, 0))
-        self.clear_failed_btn = ctk.CTkButton(tools, text="Clear failed", width=95,
+        self.clear_failed_btn = ctk.CTkButton(download_actions, text="Clear failed", width=95,
             state="disabled", command=self.clear_failed_downloads)
         self.clear_failed_btn.pack(side="right", padx=4)
         self.downloads_status = ctk.CTkLabel(downloads_tab, text="Start a download to see each file here",
             anchor="w", justify="left")
-        self.downloads_status.pack(fill="x", padx=4)
-        table = ctk.CTkFrame(downloads_tab, fg_color="transparent")
-        table.pack(fill="both", expand=True, padx=4)
+        self.downloads_status.grid(row=1, column=0, sticky="ew", padx=4)
+        table = self.downloads_table_frame = ctk.CTkFrame(downloads_tab, height=1, width=1, fg_color="transparent")
+        table.grid(row=2, column=0, sticky="nsew", padx=4)
+        table.grid_propagate(False)
         table.grid_columnconfigure(0, weight=1)
         table.grid_rowconfigure(0, weight=1)
         columns = ("file", "source", "progress", "speed", "eta", "status")
         self.downloads_table = ttk.Treeview(table, columns=columns, show="headings",
-            height=4, selectmode="browse", style="Downloads.Treeview")
+            height=1, selectmode="browse", style="Downloads.Treeview")
         for column, label, width in zip(columns,
                 ("File", "Source", "Progress", "Speed", "ETA", "Status"), (220, 200, 180, 90, 85, 220)):
             self.downloads_table.heading(column, text=label, anchor="w")
@@ -357,10 +381,12 @@ class App(ctk.CTk):
         horizontal = ctk.CTkScrollbar(table, orientation="horizontal", command=self.downloads_table.xview)
         horizontal.grid(row=1, column=0, sticky="ew")
         self.downloads_table.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        self.downloads_empty = ctk.CTkLabel(downloads_tab, text="No active downloads",
+            text_color=("#526174", "#aebacc"), wraplength=900)
         self.downloads_hint = ctk.CTkLabel(downloads_tab,
             text="Retry uses the listed files' original sources, filters and folders. Failed list lasts until the app closes.",
             anchor="w", justify="left", wraplength=1100, font=("Arial", 11))
-        self.downloads_hint.pack(fill="x", padx=4)
+        self.downloads_hint.grid(row=3, column=0, sticky="ew", padx=4)
         self._live_files = []
         self._failed_files = []
         self._failed_count = 0
@@ -369,6 +395,8 @@ class App(ctk.CTk):
         self._downloads_appearance = None
         self.activity_tabs.add("Log")
         self.activity_tabs.add("History")
+        for name in ("Log", "History"):
+            self.activity_tabs.tab(name).pack_propagate(False)
         log_tools = ctk.CTkFrame(self.activity_tabs.tab("Log"), fg_color="transparent")
         log_tools.pack(fill="x", padx=4, pady=(0, 4))
         ctk.CTkLabel(log_tools, text="Private diagnostics · No credentials or message content",
@@ -382,10 +410,12 @@ class App(ctk.CTk):
                                          font=("Courier", 11))
         self.history_box.pack(fill="both", expand=True)
         self._activity_visible = False
+        self._activity_shown = False
+        self.activity_divider.grid_remove()
         self.activity.grid_remove()
         self._load_history_tab()
-        footer = ctk.CTkFrame(self, fg_color=surface)
-        footer.grid(row=3, column=0, sticky="ew", padx=16, pady=(4, 12))
+        footer = self.footer = ctk.CTkFrame(self, fg_color=surface)
+        footer.grid(row=4, column=0, sticky="ew", padx=16, pady=(4, 12))
         footer.grid_columnconfigure(0, weight=1)
         self.progress_label = ctk.CTkLabel(footer, text="Ready · Log in to load your library", anchor="w")
         self.progress_label.grid(row=0, column=0, sticky="ew", padx=12, pady=(6, 0))
@@ -394,7 +424,7 @@ class App(ctk.CTk):
         self.progress.set(0)
         self.transfer_summary = ctk.CTkLabel(footer, text="", anchor="w", justify="left")
         self.transfer_summary.grid(row=2, column=0, columnspan=2, sticky="ew", padx=12, pady=(0, 4))
-        buttons = ctk.CTkFrame(footer, fg_color="transparent")
+        buttons = self.footer_buttons = ctk.CTkFrame(footer, fg_color="transparent")
         buttons.grid(row=0, column=1, rowspan=2, padx=8, pady=8)
         self.activity_toggle = ctk.CTkButton(buttons, text="Activity", width=75, command=self.toggle_activity)
         self.start_btn = ctk.CTkButton(buttons, text="Start download", width=125,
@@ -405,6 +435,8 @@ class App(ctk.CTk):
             button.pack(side="left", padx=4)
         self._layout_mode = None
         self.bind("<Configure>", self._on_window_resize)
+        for panel in (self.account_panel, self.footer):
+            panel.bind("<Configure>", lambda _event: self._refresh_activity_layout())
         self.after_idle(self._refresh_layout)
 
     def _choose_limit(self, label):
@@ -467,6 +499,9 @@ class App(ctk.CTk):
                     and sum(weights) > 0):
                 setattr(self, attr, weights)
         size = saved.get("window_size")
+        activity_height = saved.get("activity_height")
+        if type(activity_height) is int and 160 <= activity_height <= 600:
+            self._activity_height = activity_height
         if isinstance(size, list) and len(size) == 2 and all(type(n) is int and n > 0 for n in size):
             width = min(max(700, size[0]), self.winfo_screenwidth() - 80)
             height = min(max(600, size[1]), self.winfo_screenheight() - 80)
@@ -511,6 +546,7 @@ class App(ctk.CTk):
         saved["pane_weights"] = self._pane_weights
         saved["split_weights"] = self._split_weights
         saved["window_size"] = [self.winfo_width(), self.winfo_height()]
+        saved["activity_height"] = getattr(self, "_activity_height", None)
         try:
             write_json(self._preferences_path(), saved)
         except OSError as error:
@@ -592,14 +628,78 @@ class App(ctk.CTk):
         else:
             self.account_fields.grid_remove()
         self.account_toggle.configure(text="Hide login" if self._account_visible else "Show login")
+        self.after_idle(self._refresh_activity_layout)
 
     def toggle_activity(self):
-        self._activity_visible = not self._activity_visible
-        if self._activity_visible:
+        self._activity_visible = not (self._activity_visible and self._activity_shown)
+        if self._activity_visible and self._account_visible:
+            self._account_visible = False
+            self.account_fields.grid_remove()
+            self.account_toggle.configure(text="Show login")
+        self._refresh_activity_layout()
+        self.after_idle(self._refresh_activity_layout)
+
+    @staticmethod
+    def _fit_activity_height(available, preferred):
+        # Keep space for the library selectors/lists and the six-pixel drag handle.
+        maximum = min(600, available - 280 - 6)
+        return 0 if maximum < 160 else int(min(maximum, max(160, preferred)))
+
+    def _refresh_activity_layout(self):
+        scale = self.workspace._get_widget_scaling()
+        header = self.account_panel.winfo_height()
+        if not self._account_visible:
+            # Use the collapsed request during the idle cycle before Tk has resized it.
+            header = self.account_heading.winfo_reqheight() + 20 * scale
+        # Outer paddings total 50; leave a small allowance for DPI rounding.
+        available = max(0, (self.winfo_height() - header - self.footer.winfo_height()) / scale - 56)
+        self.grid_rowconfigure(1, weight=1, minsize=int(min(280, available) * scale))
+        has_rows = bool(self._failed_count) if self.downloads_view.get() == "Failed files" else bool(self._live_files)
+        default = 170 if (self.activity_tabs.get() == "Downloads"
+            and not self.busy and not has_rows) else 230
+        height = self._fit_activity_height(available, self._activity_height or default)
+        self._activity_shown = self._activity_visible and height > 0
+        if self._activity_shown:
+            self._current_activity_height = height
+            self.activity.configure(height=height)
+            self.activity_divider.grid()
             self.activity.grid()
         else:
             self.activity.grid_remove()
-        self.activity_toggle.configure(text="Hide activity" if self._activity_visible else "Activity")
+            self.activity_divider.grid_remove()
+        self.activity_toggle.configure(text="Hide activity" if self._activity_shown else "Activity")
+
+    def _begin_activity_resize(self, event):
+        if self._activity_shown:
+            self._activity_drag = event.y_root, self._current_activity_height
+
+    def _resize_activity(self, event):
+        if self._activity_drag is None:
+            return
+        start, height = self._activity_drag
+        scale = self.workspace._get_widget_scaling()
+        self._activity_height = max(160, min(600, int(height + (start - event.y_root) / scale)))
+        self._refresh_activity_layout()
+        if self._activity_shown:
+            self._activity_height = self._current_activity_height
+
+    def _end_activity_resize(self, _event=None):
+        self._activity_drag = None
+        self._queue_preferences()
+
+    @staticmethod
+    def _ellipsize(text, width, measure):
+        text = " ".join(text.split())
+        if measure(text) <= width:
+            return text
+        low, high = 0, len(text)
+        while low < high:
+            middle = (low + high + 1) // 2
+            if measure(text[:middle] + "…") <= width:
+                low = middle
+            else:
+                high = middle - 1
+        return text[:low] + "…"
 
     def _on_window_resize(self, event):
         if event.widget is self:
@@ -608,12 +708,25 @@ class App(ctk.CTk):
                 self._queue_preferences()
 
     def _refresh_layout(self):
-        width = self.winfo_width()
+        scale = self.workspace._get_widget_scaling()
+        width = self.winfo_width() / scale
         mode = "wide" if width >= 1160 else "split" if width >= 880 else "compact"
-        self.progress_label.configure(wraplength=max(180, width - 500))
+        narrow_footer = width < 980
+        self.progress_label.configure(wraplength=max(220, width - (56 if narrow_footer else 480)))
+        self.progress_label.grid(row=0, column=0, columnspan=2 if narrow_footer else 1,
+            sticky="ew", padx=12, pady=(6, 0))
+        self.progress.grid(row=1, column=0, columnspan=2 if narrow_footer else 1,
+            sticky="ew", padx=12, pady=(4, 10))
+        self.footer_buttons.grid(row=2 if narrow_footer else 0, column=0 if narrow_footer else 1,
+            columnspan=2 if narrow_footer else 1, rowspan=1 if narrow_footer else 2,
+            sticky="e", padx=8, pady=4 if narrow_footer else 8)
+        self.transfer_summary.grid(row=3 if narrow_footer else 2, column=0,
+            columnspan=2, sticky="ew", padx=12, pady=(0, 4))
         for label in (self.transfer_summary, self.transfer_scope, self.transfer_file, self.transfer_metrics):
             label.configure(wraplength=max(400, width - 80))
         self.downloads_hint.configure(wraplength=max(400, width - 80))
+        self.downloads_empty.configure(wraplength=max(300, width - 100))
+        self.downloads_status.configure(wraplength=max(400, width - 80))
         if mode != self._layout_mode:
             self._layout_mode = mode
             self._divider_drag = None
@@ -640,22 +753,30 @@ class App(ctk.CTk):
         if mode == "wide":
             self._pane_widths = self._fit_widths(width - 56, self._pane_weights, [280, 260, 340])
             for column, size in zip((0, 2, 4), self._pane_widths):
-                self.workspace.grid_columnconfigure(column, minsize=size)
+                self.workspace.grid_columnconfigure(column, minsize=int(size * scale))
             for column in (1, 3):
-                self.workspace.grid_columnconfigure(column, minsize=12)
+                self.workspace.grid_columnconfigure(column, minsize=int(12 * scale))
             channel_width, topic_width, _settings_width = self._pane_widths
         elif mode == "split":
             self._pane_widths = self._fit_widths(width - 44, self._split_weights, [280, 340])
-            self.workspace.grid_columnconfigure(0, minsize=self._pane_widths[0])
-            self.workspace.grid_columnconfigure(1, minsize=12)
-            self.workspace.grid_columnconfigure(2, minsize=self._pane_widths[1])
+            self.workspace.grid_columnconfigure(0, minsize=int(self._pane_widths[0] * scale))
+            self.workspace.grid_columnconfigure(1, minsize=int(12 * scale))
+            self.workspace.grid_columnconfigure(2, minsize=int(self._pane_widths[1] * scale))
             channel_width, topic_width = self._pane_widths
+            _settings_width = topic_width
         else:
             self.workspace.grid_columnconfigure(0, weight=1)
             channel_width = topic_width = width - 32
+            _settings_width = topic_width
         self.channel_hint.configure(wraplength=max(200, channel_width - 36))
-        for label in (self.source_title, self.topic_status, self.topic_empty, self.topic_count):
+        self.source_title.configure(text=self._ellipsize(self._source_title_full,
+            max(100, topic_width - 40), self._source_title_font.measure), wraplength=0)
+        for label in (self.topic_status, self.topic_empty, self.topic_count):
             label.configure(wraplength=max(200, topic_width - 40))
+        for label in (self.discussions_hint, self.sender_status, self.parallel_hint, self.settings_summary):
+            label.configure(wraplength=max(200, _settings_width - 48))
+        self._refresh_activity_layout()
+        self.after_idle(self._refresh_activity_layout)
 
     @staticmethod
     def _fit_widths(total, weights, minimums):
@@ -678,8 +799,9 @@ class App(ctk.CTk):
         if mode != self._layout_mode:
             return
         minimums = [280, 260, 340] if mode == "wide" else [280, 340]
-        delta = max(minimums[index] - widths[index],
-                    min(event.x_root - start, widths[index + 1] - minimums[index + 1]))
+        delta = max(minimums[index] - widths[index], min(
+            (event.x_root - start) / self.workspace._get_widget_scaling(),
+            widths[index + 1] - minimums[index + 1]))
         sizes = widths[:]
         sizes[index] += delta
         sizes[index + 1] -= delta
@@ -699,6 +821,8 @@ class App(ctk.CTk):
     def reset_layout(self):
         self._pane_weights = [1.0, 1.0, 1.0]
         self._split_weights = [1.0, 1.0]
+        self._activity_height = None
+        self._activity_drag = None
         self._refresh_layout()
         self._queue_preferences()
 
@@ -1065,10 +1189,13 @@ class App(ctk.CTk):
         selected = self.selected_channel()
         if selected is None:
             self.start_btn.configure(state="disabled")
+            self._source_title_full = "Choose a channel or group"
             self.source_title.configure(text="Choose a channel or group")
             return
         self.sync_reset_btn.configure(state="normal")
-        self.source_title.configure(text=f"{selected.name} [{selected.id}]")
+        self._source_title_full = f"{selected.name} [{selected.id}]"
+        self.source_title.configure(text=self._source_title_full)
+        self.after_idle(self._refresh_layout)
         broadcast = bool(getattr(selected.entity, "broadcast", False))
         self.discussions_toggle.configure(state="normal" if broadcast else "disabled")
         self.discussions_hint.configure(text=(
@@ -1233,7 +1360,7 @@ class App(ctk.CTk):
             background, foreground = ("#1b222c", "#d8e6f5") if dark else ("#ffffff", "#26384c")
             style = ttk.Style(self)
             style.configure("Downloads.Treeview", background=background,
-                fieldbackground=background, foreground=foreground, rowheight=28, borderwidth=0)
+                fieldbackground=background, foreground=foreground, rowheight=24, borderwidth=0)
             style.map("Downloads.Treeview", background=[("selected", "#245b95")],
                       foreground=[("selected", "#ffffff")])
             self.downloads_table.tag_configure("failed", foreground="#ffaaa0" if dark else "#a22020")
@@ -1278,6 +1405,21 @@ class App(ctk.CTk):
             text += (" · No failed files" if failed_view else
                      " · Finding matching media or waiting for transfers" if self.busy else " · No active transfers")
         self.downloads_status.configure(text=text)
+        if items:
+            self.downloads_empty.grid_remove()
+            self.downloads_table_frame.grid()
+        else:
+            self.downloads_table_frame.grid_remove()
+            message = ("No failed files in this session" if failed_view else
+                       "Finding matching files…" if self.busy else
+                       "No active transfers · Completed files are saved in your download folder")
+            self.downloads_empty.configure(text=message)
+            self.downloads_empty.grid(row=2, column=0, sticky="nsew", padx=8, pady=4)
+        if failed_view:
+            self.downloads_hint.grid()
+        else:
+            self.downloads_hint.grid_remove()
+        self._refresh_activity_layout()
 
     def clear_failed_downloads(self):
         if self.busy or self.downloader is None:
@@ -1340,7 +1482,7 @@ class App(ctk.CTk):
             counts += (f" · {details.get('active', 0)}/{details['parallel_limit']} active"
                        f" · Combined {format_bytes(combined)}/s")
         self.transfer_metrics.configure(text=f"{metrics}\n{counts}")
-        self.transfer_summary.configure(text=f"{metrics}  |  {counts}")
+        self.transfer_summary.configure(text=counts)
 
     def _begin_download_ui(self, parallel_downloads, retry=False):
         record_issue('download_started', level='INFO', parallel_downloads=parallel_downloads)
@@ -1348,7 +1490,7 @@ class App(ctk.CTk):
                  else "Starting download for the selected channel/topic...")
         self.busy = True
         self.sync_reset_btn.configure(state="disabled")
-        if not self._activity_visible:
+        if not self._activity_visible or not self._activity_shown:
             self.toggle_activity()
         self.activity_tabs.set("Downloads")
         self.downloads_view.set("Active files")
