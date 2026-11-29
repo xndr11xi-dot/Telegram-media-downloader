@@ -1410,9 +1410,11 @@ class App(ctk.CTk):
         if raw_parallel not in PARALLEL_DOWNLOAD_VALUES:
             self.progress_label.configure(text=f"Choose 1–{MAX_PARALLEL_DOWNLOADS} parallel downloads")
             return
+        retry_count = self._failed_count
         self._begin_download_ui(int(raw_parallel), retry=True)
         self.transfer_scope.configure(text="Retry failed files · Original sources, filters and folders")
         self.progress.configure(mode="indeterminate")
+        self.progress.set(0)
         self.progress.start()
         self.pause_btn.configure(state="normal")
         self.cancel_btn.configure(state="normal")
@@ -1421,6 +1423,7 @@ class App(ctk.CTk):
         def progress(count, skipped, _fraction):
             self.after(0, lambda: self.progress_label.configure(
                 text=f"Retry · {count} downloaded · {skipped} already present"))
+            self.after(0, lambda: self.progress.set(min((count + skipped) / retry_count, 1.0)))
         def transfer(details):
             self.after(0, self._render_transfer, details)
         def done(count, skipped):
@@ -1434,6 +1437,8 @@ class App(ctk.CTk):
                     on_transfer=transfer, parallel_downloads=int(raw_parallel),
                     reset_controls=False, on_scope_done=scope_done)
                 self.after(0, lambda: self.progress_label.configure(text=f"Retry {result}"))
+                if result == "complete":
+                    self.after(0, lambda: self.progress.set(1))
                 self.after(0, self._render_transfer, dict(totals, state=result))
                 record_issue('download_finished', level='INFO' if result == 'complete' else 'WARNING',
                              result=result, **totals)
