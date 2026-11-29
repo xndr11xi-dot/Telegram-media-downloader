@@ -1,5 +1,5 @@
 import customtkinter as ctk
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, ttk
 import asyncio
 import threading
 import os
@@ -323,6 +323,50 @@ class App(ctk.CTk):
         self.transfer_metrics = ctk.CTkLabel(transfer_tab, text="", anchor="w", justify="left")
         self.transfer_metrics.pack(fill="x", padx=8)
         self._last_transfer = {}
+        self.activity_tabs.add("Downloads")
+        downloads_tab = self.activity_tabs.tab("Downloads")
+        tools = ctk.CTkFrame(downloads_tab, fg_color="transparent")
+        tools.pack(fill="x", padx=4)
+        self.downloads_view = ctk.CTkSegmentedButton(tools,
+            values=["Active files", "Failed files"], command=lambda _value: self._refresh_download_rows())
+        self.downloads_view.pack(side="left")
+        self.downloads_view.set("Active files")
+        self.retry_failed_btn = ctk.CTkButton(tools, text="Retry failed only", width=140,
+            state="disabled", command=self.retry_failed_downloads)
+        self.retry_failed_btn.pack(side="right", padx=(4, 0))
+        self.clear_failed_btn = ctk.CTkButton(tools, text="Clear failed", width=95,
+            state="disabled", command=self.clear_failed_downloads)
+        self.clear_failed_btn.pack(side="right", padx=4)
+        self.downloads_status = ctk.CTkLabel(downloads_tab, text="Start a download to see each file here",
+            anchor="w", justify="left")
+        self.downloads_status.pack(fill="x", padx=4)
+        table = ctk.CTkFrame(downloads_tab, fg_color="transparent")
+        table.pack(fill="both", expand=True, padx=4)
+        table.grid_columnconfigure(0, weight=1)
+        table.grid_rowconfigure(0, weight=1)
+        columns = ("file", "source", "progress", "speed", "eta", "status")
+        self.downloads_table = ttk.Treeview(table, columns=columns, show="headings",
+            height=4, selectmode="browse", style="Downloads.Treeview")
+        for column, label, width in zip(columns,
+                ("File", "Source", "Progress", "Speed", "ETA", "Status"), (220, 200, 180, 90, 85, 220)):
+            self.downloads_table.heading(column, text=label, anchor="w")
+            self.downloads_table.column(column, width=width, minwidth=70, stretch=column in ("file", "source", "status"))
+        self.downloads_table.grid(row=0, column=0, sticky="nsew")
+        vertical = ctk.CTkScrollbar(table, command=self.downloads_table.yview)
+        vertical.grid(row=0, column=1, sticky="ns")
+        horizontal = ctk.CTkScrollbar(table, orientation="horizontal", command=self.downloads_table.xview)
+        horizontal.grid(row=1, column=0, sticky="ew")
+        self.downloads_table.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        self.downloads_hint = ctk.CTkLabel(downloads_tab,
+            text="Retry uses the listed files' original sources, filters and folders. Failed list lasts until the app closes.",
+            anchor="w", justify="left", wraplength=1100, font=("Arial", 11))
+        self.downloads_hint.pack(fill="x", padx=4)
+        self._live_files = []
+        self._failed_files = []
+        self._failed_count = 0
+        self._download_refresh_job = None
+        self._download_row_values = {}
+        self._downloads_appearance = None
         self.activity_tabs.add("Log")
         self.activity_tabs.add("History")
         log_tools = ctk.CTkFrame(self.activity_tabs.tab("Log"), fg_color="transparent")
@@ -370,8 +414,9 @@ class App(ctk.CTk):
         self.limit_mode.set(modes[label])
 
     def _update_limit_controls(self):
-        discussions = bool(self.channels and self.include_discussions.get()
-                           and getattr(self.selected_channel().entity, "broadcast", False))
+        selected = self.selected_channel() if self.channels else None
+        discussions = bool(selected is not None and self.include_discussions.get()
+                           and getattr(selected.entity, "broadcast", False))
         all_label = "All new messages" if discussions else "All new files"
         self.limit_label.configure(text="Channel messages per run" if discussions else "New files per topic / channel")
         self.custom_limit.configure(placeholder_text=("Number of messages, e.g. 10" if discussions
@@ -568,6 +613,7 @@ class App(ctk.CTk):
         self.progress_label.configure(wraplength=max(180, width - 500))
         for label in (self.transfer_summary, self.transfer_scope, self.transfer_file, self.transfer_metrics):
             label.configure(wraplength=max(400, width - 80))
+        self.downloads_hint.configure(wraplength=max(400, width - 80))
         if mode != self._layout_mode:
             self._layout_mode = mode
             self._divider_drag = None
@@ -724,6 +770,9 @@ class App(ctk.CTk):
             self.progress_label.configure(text="Choose a channel or group first")
             return
         selected = self.selected_channel()
+        if selected is None:
+            self.progress_label.configure(text="Choose a channel or group first")
+            return
         confirmed = messagebox.askyesno(
             "Reset saved sync?",
             f"{selected.name} [{selected.id}]\n\n"
@@ -968,7 +1017,8 @@ class App(ctk.CTk):
         count = sum(var.get() for var, _check in self.topic_checks.values())
         visible = sum(self.topic_search.get().strip().casefold() in label.casefold() for label in self.topic_checks)
         self.topic_count.configure(text=f"{count} selected · {visible} matching topics")
-        ready = bool(self.channels and (count or not getattr(self.selected_channel().entity, "forum", False)))
+        selected = self.selected_channel()
+        ready = bool(selected is not None and (count or not getattr(selected.entity, "forum", False)))
         ready = ready and (not self.sender_filter.get() or self.sender_id is not None)
         self.start_btn.configure(state="normal" if ready and not self.busy else "disabled")
         if not self.busy:
@@ -989,8 +1039,8 @@ class App(ctk.CTk):
             self.update_topic_count()
 
     def selected_channel(self):
-        return next(c for c in self.channels
-            if f"{'📢' if c.is_channel else '👥'} {c.name} [{c.id}]" == self.channel_var.get())
+        return next((c for c in self.channels
+            if f"{'📢' if c.is_channel else '👥'} {c.name} [{c.id}]" == self.channel_var.get()), None)
 
     def select_channel(self, _value=None):
         if self.busy:
@@ -1013,6 +1063,11 @@ class App(ctk.CTk):
         self.topic_search.configure(values=[])
         self.topic_count.configure(text="No topics selected")
         selected = self.selected_channel()
+        if selected is None:
+            self.start_btn.configure(state="disabled")
+            self.source_title.configure(text="Choose a channel or group")
+            return
+        self.sync_reset_btn.configure(state="normal")
         self.source_title.configure(text=f"{selected.name} [{selected.id}]")
         broadcast = bool(getattr(selected.entity, "broadcast", False))
         self.discussions_toggle.configure(state="normal" if broadcast else "disabled")
@@ -1097,6 +1152,9 @@ class App(ctk.CTk):
         self.sender_generation += 1
         generation = self.sender_generation
         selected = self.selected_channel()
+        if selected is None:
+            self.sender_status.configure(text="Choose a channel or group first")
+            return
         self.sender_id = None
         self.senders = {}
         self.sender_filter.set(True)
@@ -1155,7 +1213,83 @@ class App(ctk.CTk):
                                            else "Find and choose a sender") if selected else "Everyone")
         self.update_topic_count()
 
+    def _queue_download_rows(self, details):
+        if "files" in details:
+            self._live_files = details["files"]
+        if "failed_files" in details:
+            self._failed_files = details["failed_files"]
+        self._failed_count = details.get("failed_count", self._failed_count)
+        if self._download_refresh_job is None:
+            self._download_refresh_job = self.after(250, self._refresh_download_rows)
+
+    def _refresh_download_rows(self):
+        if self._download_refresh_job is not None:
+            self.after_cancel(self._download_refresh_job)
+            self._download_refresh_job = None
+        appearance = ctk.get_appearance_mode()
+        if appearance != self._downloads_appearance:
+            self._downloads_appearance = appearance
+            dark = appearance == "Dark"
+            background, foreground = ("#1b222c", "#d8e6f5") if dark else ("#ffffff", "#26384c")
+            style = ttk.Style(self)
+            style.configure("Downloads.Treeview", background=background,
+                fieldbackground=background, foreground=foreground, rowheight=28, borderwidth=0)
+            style.map("Downloads.Treeview", background=[("selected", "#245b95")],
+                      foreground=[("selected", "#ffffff")])
+            self.downloads_table.tag_configure("failed", foreground="#ffaaa0" if dark else "#a22020")
+        live = {item["file_id"]: item for item in self._live_files}
+        failed_view = self.downloads_view.get() == "Failed files"
+        items = [live.get(item["file_id"], item) for item in self._failed_files] if failed_view else list(live.values())
+        wanted = set()
+        labels = {"starting": "Starting", "downloading": "Downloading", "paused": "Paused",
+            "retrying": "Automatic retry", "rate_limited": "Waiting for Telegram", "cancelling": "Cancelling"}
+        for item in items:
+            key = item["file_id"]
+            wanted.add(key)
+            state = item["state"]
+            if state != "failed" and (self.downloader.cancelled or self.downloader.paused):
+                state = "cancelling" if self.downloader.cancelled else "paused"
+            total, received = item.get("total"), item.get("received", 0)
+            progress = (f"{min(received / total, 1):.0%} · {format_bytes(received)} / {format_bytes(total)}"
+                        if total else f"{format_bytes(received)} / size unknown")
+            speed = item.get("speed", 0) if state == "downloading" else 0
+            status = item.get("reason", "Download failed") if state == "failed" else labels.get(state, state)
+            if state in ("starting", "retrying", "downloading") and item.get("attempt", 1) > 1:
+                status += f" · Attempt {item['attempt']}/5"
+            values = (item["filename"], item.get("source", ""), progress,
+                      f"{format_bytes(speed)}/s", format_eta(item.get("eta") if speed else None), status)
+            tags = ("failed",) if state == "failed" else ()
+            if key not in self._download_row_values:
+                self.downloads_table.insert("", "end", iid=key, values=values, tags=tags)
+            elif self._download_row_values[key] != (values, tags):
+                self.downloads_table.item(key, values=values, tags=tags)
+            self._download_row_values[key] = values, tags
+        for key in set(self._download_row_values) - wanted:
+            self.downloads_table.delete(key)
+            del self._download_row_values[key]
+        enabled = not self.busy and self._failed_count > 0
+        self.retry_failed_btn.configure(state="normal" if enabled else "disabled",
+                                       text=f"Retry failed only ({self._failed_count})" if self._failed_count else "Retry failed only")
+        self.clear_failed_btn.configure(state="normal" if enabled else "disabled")
+        text = f"{len(live)} active · {self._failed_count} failed"
+        if failed_view and self._failed_count > len(items):
+            text += f" · Showing latest {len(items)} failures; Retry includes all"
+        elif not items:
+            text += (" · No failed files" if failed_view else
+                     " · Finding matching media or waiting for transfers" if self.busy else " · No active transfers")
+        self.downloads_status.configure(text=text)
+
+    def clear_failed_downloads(self):
+        if self.busy or self.downloader is None:
+            return
+        self.downloader.clear_failed_downloads()
+        self._failed_files, self._failed_count = [], 0
+        self._refresh_download_rows()
+        self.log("Cleared the failed-file list for this session. Saved files are unchanged.")
+
     def _render_transfer(self, details):
+        if "files" in details or "failed_files" in details:
+            self._queue_download_rows(details)
         previous = self._last_transfer
         if details.get("state") == "rate_update":
             details = {**previous, **details, "state": previous.get("state", "scanning")}
@@ -1208,10 +1342,131 @@ class App(ctk.CTk):
         self.transfer_metrics.configure(text=f"{metrics}\n{counts}")
         self.transfer_summary.configure(text=f"{metrics}  |  {counts}")
 
+    def _begin_download_ui(self, parallel_downloads, retry=False):
+        record_issue('download_started', level='INFO', parallel_downloads=parallel_downloads)
+        self.log("Retrying failed files in their original locations..." if retry
+                 else "Starting download for the selected channel/topic...")
+        self.busy = True
+        self.sync_reset_btn.configure(state="disabled")
+        if not self._activity_visible:
+            self.toggle_activity()
+        self.activity_tabs.set("Downloads")
+        self.downloads_view.set("Active files")
+        self._live_files = []
+        self._refresh_download_rows()
+        self._render_transfer({"state": "scanning", "downloaded": 0, "skipped": 0})
+        # Reset before scheduling so an immediate Cancel cannot be overwritten.
+        self.downloader.paused = False
+        self.downloader.cancelled = False
+        for button in self.channel_buttons.values():
+            button.configure(state="disabled")
+        self.select_topics_btn.configure(state="disabled")
+        self.clear_topics_btn.configure(state="disabled")
+        self.channel_search.configure(state="disabled")
+        self.topic_search.configure(state="disabled")
+        self.sender_query.configure(state="disabled")
+        self.sender_toggle.configure(state="disabled")
+        self.sender_find.configure(state="disabled")
+        self.discussions_toggle.configure(state="disabled")
+        self.parallel_menu.configure(state="disabled")
+        for _var, check in self.topic_checks.values():
+            check.configure(state="disabled")
+
+    def _finish_download_ui(self):
+        selected = self.selected_channel()
+        self.busy = False
+        self.sync_reset_btn.configure(state="normal" if selected is not None else "disabled")
+        self.progress.stop()
+        self.progress.configure(mode="determinate")
+        for button in self.channel_buttons.values():
+            button.configure(state="normal")
+        self.select_topics_btn.configure(state="normal" if self.topics else "disabled")
+        self.clear_topics_btn.configure(state="normal" if self.topics else "disabled")
+        self.channel_search.configure(state="normal")
+        self.sender_query.configure(state="normal")
+        self.sender_toggle.configure(state="normal")
+        self.sender_find.configure(state="normal")
+        self.parallel_menu.configure(state="normal")
+        self.discussions_toggle.configure(
+            state="normal" if getattr(getattr(selected, "entity", None), "broadcast", False) else "disabled")
+        self.topic_search.configure(state="normal" if self.topics else "disabled")
+        for _var, check in self.topic_checks.values():
+            check.configure(state="normal")
+        can_start = selected is not None and (not getattr(selected.entity, "forum", False)
+            or any(var.get() for var, _check in self.topic_checks.values()))
+        can_start = can_start and (not self.sender_filter.get() or self.sender_id is not None)
+        self.start_btn.configure(state="normal" if can_start else "disabled")
+        self.pause_btn.configure(state="disabled", text="⏸ Pause")
+        self.cancel_btn.configure(state="disabled")
+        self._live_files = []
+        if self._failed_count:
+            self.downloads_view.set("Failed files")
+        self._refresh_download_rows()
+
+    def retry_failed_downloads(self):
+        if self.busy or self.downloader is None or not self._failed_count:
+            return
+        raw_parallel = self.parallel_downloads.get()
+        if raw_parallel not in PARALLEL_DOWNLOAD_VALUES:
+            self.progress_label.configure(text=f"Choose 1–{MAX_PARALLEL_DOWNLOADS} parallel downloads")
+            return
+        self._begin_download_ui(int(raw_parallel), retry=True)
+        self.transfer_scope.configure(text="Retry failed files · Original sources, filters and folders")
+        self.progress.configure(mode="indeterminate")
+        self.progress.start()
+        self.pause_btn.configure(state="normal")
+        self.cancel_btn.configure(state="normal")
+        self.start_btn.configure(state="disabled")
+        totals = {"downloaded": 0, "skipped": 0}
+        def progress(count, skipped, _fraction):
+            self.after(0, lambda: self.progress_label.configure(
+                text=f"Retry · {count} downloaded · {skipped} already present"))
+        def transfer(details):
+            self.after(0, self._render_transfer, details)
+        def done(count, skipped):
+            totals.update(downloaded=count, skipped=skipped)
+        def scope_done(channel, folder, count, skipped):
+            save_history(getattr(channel, "name", "Channel") + " / Failed-file retry", folder, count)
+            self.after(0, self._load_history_tab)
+        async def run():
+            try:
+                result = await self.downloader.retry_failed(progress, self.log, done,
+                    on_transfer=transfer, parallel_downloads=int(raw_parallel),
+                    reset_controls=False, on_scope_done=scope_done)
+                self.after(0, lambda: self.progress_label.configure(text=f"Retry {result}"))
+                self.after(0, self._render_transfer, dict(totals, state=result))
+                record_issue('download_finished', level='INFO' if result == 'complete' else 'WARNING',
+                             result=result, **totals)
+            except Exception as error:
+                self._show_download_failure(error, totals)
+            finally:
+                self.after(0, self._finish_download_ui)
+        observe_future(asyncio.run_coroutine_threadsafe(run(), self.loop))
+
+    def _show_download_failure(self, error, totals):
+        if isinstance(error, TopicFolderConflict):
+            record_issue('topic_folder_conflict', error)
+            message = "Topic folder conflict · Check Activity"
+            state = "failed"
+        elif is_storage_full(error):
+            record_issue('download_storage_full', error)
+            message = storage_full_message(error.errno)
+            state = "storage_full"
+        else:
+            record_issue('download_failed', error)
+            message = "Download failed · Check connection and local file permissions"
+            state = "failed"
+        self.log(message + ". Unfinished sync was retained.")
+        self.after(0, lambda: self.progress_label.configure(text=message))
+        self.after(0, self._render_transfer, dict(totals, state=state))
+
     def start_download(self):
         if self.busy:
             return
         selected = self.selected_channel()
+        if selected is None:
+            self.progress_label.configure(text="Choose a channel or group before starting")
+            return
         raw_parallel = self.parallel_downloads.get()
         if raw_parallel not in PARALLEL_DOWNLOAD_VALUES:
             self.progress_label.configure(text=f"Choose 1–{MAX_PARALLEL_DOWNLOADS} parallel downloads")
@@ -1270,30 +1525,7 @@ class App(ctk.CTk):
         folder = group_folder(self.folder_path.get(), selected.name, selected.id)
 
         base_folder = folder
-        record_issue('download_started', level='INFO', parallel_downloads=parallel_downloads)
-        self.log("Starting download for the selected channel/topic...")
-        self.busy = True
-        self.sync_reset_btn.configure(state="disabled")
-        if not self._activity_visible:
-            self.toggle_activity()
-        self.activity_tabs.set("Transfer")
-        self._render_transfer({"state": "scanning", "downloaded": 0, "skipped": 0})
-        # Reset before scheduling so an immediate Cancel cannot be overwritten.
-        self.downloader.paused = False
-        self.downloader.cancelled = False
-        for button in self.channel_buttons.values():
-            button.configure(state="disabled")
-        self.select_topics_btn.configure(state="disabled")
-        self.clear_topics_btn.configure(state="disabled")
-        self.channel_search.configure(state="disabled")
-        self.topic_search.configure(state="disabled")
-        self.sender_query.configure(state="disabled")
-        self.sender_toggle.configure(state="disabled")
-        self.sender_find.configure(state="disabled")
-        self.discussions_toggle.configure(state="disabled")
-        self.parallel_menu.configure(state="disabled")
-        for _var, check in self.topic_checks.values():
-            check.configure(state="disabled")
+        self._begin_download_ui(parallel_downloads)
         reverse = self.reverse.get()
         if limit_mode == "all" or include_discussions:
             self.progress.configure(mode="indeterminate")
@@ -1375,29 +1607,7 @@ class App(ctk.CTk):
                     self.after(0, lambda: self.progress_label.configure(text="Download failed"))
                     self.after(0, self._render_transfer, dict(totals, state="failed"))
             finally:
-                self.after(0, finish)
-        def finish():
-            self.busy = False
-            self.sync_reset_btn.configure(state="normal" if self.channels else "disabled")
-            self.progress.stop()
-            self.progress.configure(mode="determinate")
-            for button in self.channel_buttons.values():
-                button.configure(state="normal")
-            self.select_topics_btn.configure(state="normal" if self.topics else "disabled")
-            self.clear_topics_btn.configure(state="normal" if self.topics else "disabled")
-            self.channel_search.configure(state="normal")
-            self.sender_query.configure(state="normal")
-            self.sender_toggle.configure(state="normal")
-            self.sender_find.configure(state="normal")
-            self.parallel_menu.configure(state="normal")
-            self.discussions_toggle.configure(
-                state="normal" if getattr(selected.entity, "broadcast", False) else "disabled")
-            self.topic_search.configure(state="normal" if self.topics else "disabled")
-            for _var, check in self.topic_checks.values():
-                check.configure(state="normal")
-            self.start_btn.configure(state="normal")
-            self.pause_btn.configure(state="disabled", text="⏸ Pause")
-            self.cancel_btn.configure(state="disabled")
+                self.after(0, self._finish_download_ui)
         observe_future(asyncio.run_coroutine_threadsafe(run_download(), self.loop))
 
     def pause(self):
