@@ -140,21 +140,94 @@ restore automatically, including settings in the collapsed section.
 Drag the vertical dividers to set the width of each section. Widths and window
 size are saved automatically and restored on the next launch. Each section has
 a minimum width to keep controls accessible. Reset layout restores balanced
-section widths. At 1160 pixels or wider all three columns are visible. Medium windows keep the
+section widths and automatic Activity sizing. At 1160 pixels or wider all three columns are visible. Medium windows keep the
 sidebar and switch between Topics and Settings. Below 880 pixels, the Channels,
 Topics and Settings switch shows one panel at a time. Resizing preserves inputs.
 The app follows the system's light or dark appearance.
 
 Login collapses after your channels load and can be reopened with Show login.
-Activity opens Transfer, Log and History tabs above the footer. Transfer opens
-automatically when a download starts and shows the current source and file,
+Activity opens Downloads, Transfer, Log and History tabs above the footer. Downloads
+opens automatically when a run starts. Transfer shows the latest source and file,
 received/total bytes, file percentage, average transfer speed and estimated time
-remaining for that file. A compact summary stays in the footer when Activity is
-closed. Downloaded/skipped counts cover all selected topics. Unknown file sizes
+remaining for that file. The footer keeps downloaded/skipped counts, active-file
+count and combined speed; detailed file metrics stay in Activity. Downloaded/skipped counts cover all selected topics. Unknown file sizes
 show size unknown and no ETA. Speed is averaged over the current attempt,
 excluding paused time, and resets on retry. All mode scans without a known file
 total, so the main progress bar remains animated during scanning. Progress and the
 Start / Pause / Cancel controls stay available at the bottom.
+
+Activity has a bounded height so an empty table or long file/source names cannot
+take space away from the library panels. Empty Downloads views show a compact
+message. Drag the horizontal divider above Activity up or down to change its
+height; that preference is remembered. Resizing the window temporarily clamps the
+height to protect space for the channel/topic lists and controls. Reset layout
+returns to automatic sizing. Automatic sizing stays steady during a run and
+compacts the empty view after it finishes.
+
+On short windows, Activity can be temporarily hidden when login fields need the
+space; it returns when enough space is available. Opening Activity collapses
+login. Narrow windows put the footer buttons on their own row. Long source
+headings use a one-line ellipsis, while the selectors retain full names and IDs.
+Transfer details scroll within their tab, and settings hints follow the pane width.
+
+## Live downloads and retry failed files
+
+Open **Activity → Downloads** to see **Active files**. Each row shows its source,
+filename, received/total bytes, percentage, average speed, file ETA and status.
+Unknown sizes show no percentage or ETA. Automatic retry attempts and Telegram
+waits appear in the status column. Pause clears each row's speed and ETA while
+keeping its byte progress. Completed files leave the active list; the compact
+summary and Transfer tab retain the latest overall/file details. The table has
+vertical and horizontal scrollbars for many files and narrower windows. Updates
+are coalesced to keep parallel transfers responsive.
+
+After a file exhausts its automatic attempts, **Failed files** shows a safe error
+reason. A storage failure also records the file that encountered it. Once the run
+stops, **Retry failed only** retries the failed records from this app session,
+using their original sources, topics/discussions, media/sender/date filters and
+destination folders. Changing the current channel or settings does not redirect
+these retries. The current Parallel downloads selection still controls concurrency.
+The table shows the latest 100 failures; the count and Retry button include all.
+
+Retries fetch only the listed message IDs. They do not scan channel history,
+check older posts' discussions, or advance sync checkpoints. Freshly fetched
+messages must still match their original scope, filters and media identity.
+Unavailable or changed messages stay failed for review. Files already present
+are skipped. A later normal run can finish the previous scope and its sync.
+
+Retry and Clear are disabled while a job is active. **Clear failed** removes only
+the session's retry records; it does not delete media or reset sync. Closing the
+app clears this list. Cancelled transfers, files not yet started and failed source
+scans are not added as new failed-file records; use Start download again for
+those cases. This list is held in memory and is never written to the repository,
+preferences, history or diagnostic logs.
+
+### macOS GUI checks
+
+1. Launch this feature branch, log in and download a few small files with 2–4
+   parallel downloads. Downloads should open automatically and show independent
+   rows. Try wide/short (1280×700), medium (960×760) and narrow (720×700) windows.
+   Channel/topic lists and footer controls should retain usable space. Use the
+   table scrollbars; an empty view should show a compact message. Drag the divider
+   above Activity, restart and confirm its height preference returns. Reset layout
+   should restore automatic sizing. Long source headings should not grow vertically.
+2. Pause and resume. All active rows should show zero speed/no ETA while paused,
+   retain progress and resume normally. Completed rows should leave Active files.
+3. In a temporary test destination, use Custom number 1 and a small photo. After
+   it downloads, use Finder to move that test photo aside and create a folder with
+   exactly the same filename at its old location. Start the same Custom 1 download
+   again. The blocked destination should produce a failed row after automatic
+   retries. This exercises a file failure without filling a drive or changing
+   permissions on personal folders.
+4. Rename the blocking test folder. Optionally select another source or folder in
+   the app, then click Retry failed only. Only the listed file should be fetched,
+   saved to its original destination and removed from Failed files. The main
+   sync position should be retained. Check the actual interaction and layout on
+   the target Mac.
+5. Check a regular channel, multiple forum topics and selected-post discussions.
+   Cancel during a run; completed files should remain and partial files disappear.
+   Clear failed should leave saved media and sync untouched. Restarting should
+   clear the failed list while retaining the normal saved preferences.
 
 ## Parallel downloads
 
