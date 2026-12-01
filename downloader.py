@@ -24,11 +24,12 @@ import re
 import tempfile
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import islice
 from datetime import datetime, timedelta, timezone
 from local_data import read_json, write_json
 from diagnostics import record_issue
+from media_catalog import VideoCatalog, CatalogError
 
 # ── Incremental sync ──
 SYNC_FILE = "sync_state.json"
@@ -226,6 +227,9 @@ class _RetryFile:
     discussion: object
     media_id: object
     source: str
+    check_duplicate_videos: bool = False
+    media_size: int = 0
+    review_approved: bool = False
 
 
 def _media_identity(message):
@@ -234,6 +238,16 @@ def _media_identity(message):
         value = getattr(getattr(media, kind, None), "id", None)
         if value is not None:
             return kind, value
+    return None
+
+
+def _video_info(message):
+    document = getattr(getattr(message, "media", None), "document", None)
+    if document is None or not getattr(document, "mime_type", "").startswith("video/"):
+        return None
+    identity, size = getattr(document, "id", None), getattr(document, "size", None)
+    if type(identity) is int and type(size) is int and 0 < size <= 2**63 - 1:
+        return identity, size
     return None
 
 
@@ -339,6 +353,71 @@ class _FileTransfer:
 
 
 class TelegramDownloader:
+    def _reviews(self):
+        if not hasattr(self, "_video_reviews"):
+            self._video_reviews = {}
+            self._review_revision = 0
+        return self._video_reviews
+
+    def _remember_review(self, item, matches, reason=None):
+        self._reviews().pop(item.key, None)
+        reason = reason or f"Same byte size as {matches[0]}" + (f" (+{len(matches)-1} more)" if len(matches) > 1 else "")
+        self._reviews()[item.key] = (item, dict(file_id=item.key, filename=item.filename,
+            source=item.source, state="needs_review", reason=reason, matches=tuple(matches[:5]),
+            received=0, total=item.media_size, speed=0, eta=None, attempt=1))
+        self._review_revision += 1
+
+    def _forget_review(self, key):
+        if self._reviews().pop(key, None) is not None:
+            self._review_revision += 1
+
+    def _resolve_review_copies(self, item):
+        resolved = set()
+        for key, (other, _row) in list(self._reviews().items()):
+            if (other.channel.id == item.channel.id and other.topic_id == item.topic_id
+                    and os.path.normcase(os.path.realpath(other.folder)) == os.path.normcase(os.path.realpath(item.folder))
+                    and other.media_id == item.media_id and other.media_size == item.media_size):
+                self._forget_review(key)
+                resolved.add(key)
+        return resolved
+
+    async def skip_reviewed(self, keys, on_log, on_transfer=None):
+        """Explicitly skip selected messages, without changing any sync checkpoint."""
+        count = 0
+        catalogs = {}
+        try:
+            for key in tuple(dict.fromkeys(keys)):
+                record = self._reviews().get(key)
+                if record is None:
+                    continue
+                item, _row = record
+                scope = item.channel.id, item.topic_id, item.folder
+                if scope not in catalogs:
+                    catalogs[scope] = VideoCatalog(*scope)
+                catalogs[scope].choose(item.message_id, item.media_id[1], item.media_size, 'skip')
+                self._forget_review(key)
+                self._forget_failure(key)
+                count += 1
+                await asyncio.sleep(0)
+        finally:
+            for catalog in catalogs.values():
+                catalog.close()
+            if on_transfer is not None:
+                on_transfer(dict(state='review_choices', downloaded=0, skipped=count, files=[],
+                    review_count=len(self._reviews()), review_files=[dict(row) for _item,row in
+                    reversed(list(islice(reversed(self._reviews().values()), 100)))],
+                    failed_count=len(self._failures()), failed_files=[dict(row) for _item,row in
+                    reversed(list(islice(reversed(self._failures().values()), 100)))]))
+        on_log(f"Skipped {count} selected messages after review; saved media and sync are unchanged.")
+        return count
+
+    async def download_reviewed(self, keys, on_progress, on_log, on_done, on_transfer=None,
+                               parallel_downloads=DEFAULT_PARALLEL_DOWNLOADS,
+                               reset_controls=True, on_scope_done=None):
+        items = [self._reviews()[key][0] for key in dict.fromkeys(keys) if key in self._reviews()]
+        return await self._download_recorded(items, 'review', on_progress, on_log, on_done,
+            on_transfer, parallel_downloads, reset_controls, on_scope_done)
+
     def _failures(self):
         if not hasattr(self, "_failed_downloads"):
             self._failed_downloads = {}
@@ -365,14 +444,19 @@ class TelegramDownloader:
     async def retry_failed(self, on_progress, on_log, on_done, on_transfer=None,
                            parallel_downloads=DEFAULT_PARALLEL_DOWNLOADS,
                            reset_controls=True, on_scope_done=None):
+        return await self._download_recorded([item for item, _row in tuple(self._failures().values())],
+            'retry', on_progress, on_log, on_done, on_transfer, parallel_downloads, reset_controls, on_scope_done)
+
+    async def _download_recorded(self, records, mode, on_progress, on_log, on_done,
+                                 on_transfer, parallel_downloads, reset_controls, on_scope_done):
         if type(parallel_downloads) is not int or not 1 <= parallel_downloads <= MAX_PARALLEL_DOWNLOADS:
             raise ValueError(f"Choose between 1 and {MAX_PARALLEL_DOWNLOADS} parallel downloads")
         if reset_controls:
             self.paused = self.cancelled = False
         groups = {}
-        for item, _row in tuple(self._failures().values()):
+        for item in records:
             scope = (item.channel.id, item.base_folder, item.media_filter, item.topic_id,
-                     item.reverse, item.cutoff_date, item.sender_id)
+                     item.reverse, item.cutoff_date, item.sender_id, item.check_duplicate_videos)
             groups.setdefault(scope, []).append(item)
         count = skipped = 0
         status = "complete"
@@ -402,12 +486,14 @@ class TelegramDownloader:
                         topic_id=item.topic_id, reset_controls=False, cutoff_date=item.cutoff_date,
                         sender_id=item.sender_id, parallel_downloads=parallel_downloads,
                         on_transfer=transfer if on_transfer is not None else None,
-                        retry_items=tuple(items))
+                        check_duplicate_videos=item.check_duplicate_videos,
+                        **({'review_items':tuple(items)} if mode == 'review' else {'retry_items':tuple(items)}))
                 finally:
                     count += group_result[0]
                     skipped += group_result[1]
                 if result != "complete":
-                    status = result
+                    if result != 'review' or status == 'complete':
+                        status = result
                     if result == "cancelled":
                         break
         finally:
@@ -540,7 +626,12 @@ class TelegramDownloader:
 
         return False
 
-    async def download(self, channel, folder, media_filter, limit_mode, custom_limit, reverse, on_progress, on_log, on_done, topic_id=None, reset_controls=True, cutoff_date=None, on_transfer=None, sender_id=None, include_discussions=False, parallel_downloads=DEFAULT_PARALLEL_DOWNLOADS, retry_items=None):
+    async def download(self, channel, folder, media_filter, limit_mode, custom_limit, reverse, on_progress, on_log, on_done, topic_id=None, reset_controls=True, cutoff_date=None, on_transfer=None, sender_id=None, include_discussions=False, parallel_downloads=DEFAULT_PARALLEL_DOWNLOADS, retry_items=None, check_duplicate_videos=False, review_items=None):
+        if retry_items is not None and review_items is not None:
+            raise ValueError("Choose one recorded-file action")
+        recorded_items = review_items if review_items is not None else retry_items
+        if type(check_duplicate_videos) is not bool:
+            raise ValueError("Duplicate checking must be on or off")
         if type(parallel_downloads) is not int or not 1 <= parallel_downloads <= MAX_PARALLEL_DOWNLOADS:
             raise ValueError(f"Choose between 1 and {MAX_PARALLEL_DOWNLOADS} parallel downloads")
         if sender_id is not None and (type(sender_id) is not int or sender_id == 0):
@@ -555,7 +646,7 @@ class TelegramDownloader:
             self.cancelled = False
         os.makedirs(folder, exist_ok=True)
         include_discussions = bool(include_discussions and not forum
-                                   and getattr(channel.entity, "broadcast", False) and retry_items is None)
+                                   and getattr(channel.entity, "broadcast", False) and recorded_items is None)
 
         # ── File limit ──
         if limit_mode == "all":
@@ -564,21 +655,33 @@ class TelegramDownloader:
             file_limit = custom_limit
         else:
             file_limit = int(limit_mode)
-        if retry_items is not None:
-            file_limit = len(retry_items)
+        if recorded_items is not None:
+            file_limit = len(recorded_items)
 
         count = 0
         skipped = 0
         last_skip_report = 0.0
         pending = set()
         reserved = set()
+        held_reviews = set()
+        inflight_videos = {}
+        inflight_sizes = {}
+        catalogs = {}
+        had_failures = False
         active = {}
         transfer_rate = _TransferRate()
         cooldown_until = 0.0
         storage_errno = None
         scan_task = None
         self._failures()
+        self._reviews()
         last_failure_revision = -1
+        last_review_revision = -1
+
+        def video_catalog(destination_folder):
+            if destination_folder not in catalogs:
+                catalogs[destination_folder] = VideoCatalog(channel.id, topic_id, destination_folder)
+            return catalogs[destination_folder]
 
         def rate_blocked():
             return (self.paused or self.cancelled or storage_errno is not None
@@ -589,7 +692,7 @@ class TelegramDownloader:
             transfer_rate.add(size)
 
         def notify(state, **details):
-            nonlocal last_skip_report, last_failure_revision
+            nonlocal last_skip_report, last_failure_revision, last_review_revision
             if on_transfer is None:
                 return
             if state == "skipping":
@@ -610,11 +713,15 @@ class TelegramDownloader:
             if self._failure_revision != last_failure_revision:
                 recent = islice(reversed(self._failures().values()), 100)
                 details["failed_files"] = list(reversed([dict(row) for _item, row in recent]))
+            if self._review_revision != last_review_revision:
+                recent = islice(reversed(self._reviews().values()), 100)
+                details['review_files'] = list(reversed([dict(row) for _item, row in recent]))
             on_transfer(dict(state=state, downloaded=count, skipped=skipped,
                              limit=file_limit, active=len(active), parallel_limit=parallel_downloads,
                              aggregate_speed=aggregate, files=files,
-                             failed_count=len(self._failures()), **details))
+                             failed_count=len(self._failures()), review_count=len(self._reviews()), **details))
             last_failure_revision = self._failure_revision
+            last_review_revision = self._review_revision
 
         if file_limit is not None and (type(file_limit) is not int or file_limit < 1):
             raise ValueError("File limit must be positive")
@@ -624,12 +731,13 @@ class TelegramDownloader:
             file_limit = None
 
         # A restricted date scan must not change or depend on the unrestricted checkpoint.
-        use_checkpoint = limit_mode == "all" and cutoff_date is None and retry_items is None
+        use_checkpoint = limit_mode == "all" and cutoff_date is None and recorded_items is None
         last_id = load_last_id(channel.id, topic_id, media_filter, folder, sender_id) if use_checkpoint else 0
         high_id = last_id
         complete = True
-        if retry_items is not None:
-            on_log(f"Retrying {len(retry_items)} listed files with their original settings; no history scan.")
+        if recorded_items is not None:
+            action = 'Downloading reviewed' if review_items is not None else 'Retrying'
+            on_log(f"{action} {len(recorded_items)} listed files with their original settings; no history scan.")
         elif include_discussions and parent_limit:
             on_log(f"🔍 Scanning up to {parent_limit} channel messages and their discussions...")
         elif last_id:
@@ -682,7 +790,7 @@ class TelegramDownloader:
             return True
 
         def finish_thread(thread):
-            nonlocal complete
+            nonlocal complete, had_failures
             if (not thread["enumerated"] or thread["pending"] or thread["saved"]
                     or not thread["complete"] or self.cancelled or storage_errno is not None or not use_checkpoint):
                 return
@@ -691,6 +799,7 @@ class TelegramDownloader:
                              thread["folder"], sender_id, thread["identity"])
                 thread["saved"] = True
             except Exception as error:
+                had_failures = True
                 record_issue('discussion_checkpoint_save_failed', error)
                 thread["complete"] = complete = False
                 if stop_for_storage(error):
@@ -698,7 +807,7 @@ class TelegramDownloader:
                 on_log("Could not save discussion sync. It can be retried without skipping unfinished files.")
 
         async def reap(wait=False):
-            nonlocal complete
+            nonlocal complete, had_failures
             if self.cancelled or storage_errno is not None:
                 for task in pending:
                     task.cancel()
@@ -715,6 +824,7 @@ class TelegramDownloader:
                 except asyncio.CancelledError:
                     complete = False
                 except Exception as error:
+                    had_failures = True
                     record_issue('worker_failed', error)
                     complete = False
                     on_log("A file could not be processed; unfinished sync was retained.")
@@ -746,17 +856,29 @@ class TelegramDownloader:
                     pass
 
         async def run_file(message, destination_folder, filename, destination, thread, retry_item):
-            nonlocal complete
+            nonlocal complete, had_failures
             succeeded = False
             try:
                 succeeded = await transfer_media(message, destination_folder, filename, destination, retry_item)
             finally:
                 if not succeeded:
                     complete = False
+                    had_failures = True
                     if thread is not None:
                         thread["complete"] = False
                 reserved.discard(destination)
                 active.pop(destination, None)
+                info = _video_info(message) if check_duplicate_videos else None
+                if info is not None:
+                    key = destination_folder, *info
+                    if inflight_videos.get(key) is asyncio.current_task():
+                        inflight_videos.pop(key, None)
+                    size_key = destination_folder, info[1]
+                    matching = inflight_sizes.get(size_key)
+                    if matching is not None:
+                        matching.discard(asyncio.current_task())
+                        if not matching:
+                            inflight_sizes.pop(size_key, None)
                 if thread is not None:
                     thread["pending"] -= 1
                     finish_thread(thread)
@@ -839,6 +961,16 @@ class TelegramDownloader:
                             if not stop_for_storage(error):
                                 on_log("Could not remove an interrupted temporary file. Check destination permissions.")
             if succeeded:
+                info = _video_info(message) if check_duplicate_videos else None
+                if info is not None:
+                    try:
+                        if video_catalog(destination_folder).remember(*info, filename):
+                            held_reviews.difference_update(self._resolve_review_copies(retry_item))
+                    except CatalogError as error:
+                        record_issue('media_catalog_failed', error)
+                        if not stop_for_storage(error):
+                            on_log('Video saved; its duplicate catalog could not be updated. Existing files are preserved.')
+                self._forget_review(retry_item.key)
                 # Reporting failures must never retry a file already committed.
                 transfer.report("file_complete", force=True)
                 fraction = 0.0 if not file_limit else min(count / file_limit, 1.0)
@@ -871,6 +1003,7 @@ class TelegramDownloader:
 
             filename = media_filename(message)
             destination = os.path.join(destination_folder, filename)
+            info = _video_info(message) if check_duplicate_videos else None
             if retry_item is None:
                 identity = f"{channel.id}:{message.id}:{os.path.realpath(destination)}"
                 source = getattr(channel, "name", "Channel")
@@ -883,7 +1016,8 @@ class TelegramDownloader:
                     reverse, cutoff_date, sender_id, message.id,
                     thread["peer"] if thread is not None else channel.entity,
                     thread["identity"] if thread is not None else None,
-                    _media_identity(message), source)
+                    _media_identity(message), source, check_duplicate_videos,
+                    info[1] if info is not None else 0)
             if os.path.islink(destination):
                 raise ValueError("Download destination must not be a symbolic link")
             legacy_destination = os.path.join(destination_folder, legacy_media_filename(message))
@@ -896,31 +1030,69 @@ class TelegramDownloader:
                 skipped += 1
                 if destination not in reserved:
                     self._forget_failure(retry_item.key)
+                    self._forget_review(retry_item.key)
                 notify("skipping", filename=filename)
                 return True
 
+            if info is not None:
+                catalog = video_catalog(destination_folder)
+                same_id = inflight_videos.get((destination_folder, *info))
+                approved = retry_item.review_approved or catalog.choice(message.id, *info) == 'download'
+                previous = ({same_id} if same_id is not None else
+                            set(inflight_sizes.get((destination_folder, info[1]), ())) if not approved else set())
+                if previous:
+                    # A pending transfer is not a saved copy. Wait for its outcome.
+                    await asyncio.gather(*previous, return_exceptions=True)
             await reap()
             while pending and (len(pending) >= parallel_downloads
-                               or (file_limit and count + len(pending) >= file_limit)):
+                               or (file_limit and count + len(pending) + len(held_reviews) >= file_limit)):
                 await reap(wait=True)
             if not await ready():
                 return False
-            if file_limit and count >= file_limit:
+            if file_limit and count + len(held_reviews) >= file_limit:
                 return True
+            if info is not None:
+                catalog = video_catalog(destination_folder)
+                existing = catalog.exact(*info)
+                choice = catalog.choice(message.id, *info)
+                if existing is not None or choice == 'skip':
+                    skipped += 1
+                    self._forget_failure(retry_item.key)
+                    if existing is not None:
+                        held_reviews.difference_update(self._resolve_review_copies(retry_item))
+                        on_log(f'Duplicate video skipped: message {message.id}; saved as {existing}.')
+                    else:
+                        self._forget_review(retry_item.key)
+                        on_log(f'Message {message.id} skipped after your size review.')
+                    notify('skipping', filename=filename)
+                    return True
+                matches = catalog.same_size(info[1])
+                if matches and choice != 'download' and not retry_item.review_approved:
+                    held_reviews.add(retry_item.key)
+                    self._remember_review(retry_item, matches)
+                    self._forget_failure(retry_item.key)
+                    on_log(f'Video held for review: message {message.id}, {info[1]} bytes. Equal size does not prove duplicate content.')
+                    notify('needs_review', file_id=retry_item.key, filename=filename)
+                    return False
             reserved.add(destination)
             if thread is not None:
                 thread["pending"] += 1
-            pending.add(asyncio.create_task(run_file(
-                message, destination_folder, filename, destination, thread, retry_item)))
+            task = asyncio.create_task(run_file(
+                message, destination_folder, filename, destination, thread, retry_item))
+            pending.add(task)
+            if info is not None:
+                inflight_videos[(destination_folder, *info)] = task
+                inflight_sizes.setdefault((destination_folder, info[1]), set()).add(task)
             return True
 
         async def scan_retries():
-            nonlocal complete, cooldown_until
-            for item in retry_items:
+            nonlocal complete, cooldown_until, had_failures
+            for item in recorded_items:
                 if not await ready():
                     complete = False
                     break
-                if self._failures().get(item.key, (None,))[0] is not item:
+                bank = self._reviews() if review_items is not None else self._failures()
+                if bank.get(item.key, (None,))[0] is not item:
                     continue
                 message = None
                 reason = "Message unavailable · Check source access"
@@ -955,6 +1127,8 @@ class TelegramDownloader:
                 if valid:
                     valid = bool(getattr(message, "media", None)) and self.matches_filter(message, item.media_filter)
                     valid = valid and _media_identity(message) == item.media_id
+                    if item.media_size:
+                        valid = valid and _video_info(message) == (item.media_id[1], item.media_size)
                     if item.sender_id is not None:
                         valid = valid and getattr(message, "sender_id", None) == item.sender_id
                     if item.cutoff_date is not None:
@@ -963,13 +1137,21 @@ class TelegramDownloader:
                     reason = "Media or original filters changed · Start a new download to review"
                 if not valid:
                     complete = False
-                    self._remember_failure(item, reason)
+                    had_failures = True
+                    if review_items is not None:
+                        self._remember_review(item, bank[item.key][1].get('matches', ()), reason)
+                    else:
+                        self._remember_failure(item, reason)
                     notify("failed", file_id=item.key, filename=item.filename, source=item.source)
                     continue
+                if review_items is not None:
+                    video_catalog(item.folder).choose(item.message_id, item.media_id[1], item.media_size, 'download')
+                    self._forget_review(item.key)
+                    item = replace(item, review_approved=True)
                 await process_media(message, item.folder, retry_item=item)
 
         async def scan():
-            nonlocal complete, high_id
+            nonlocal complete, high_id, had_failures
             # Discussion reads use the same parent window as this run. All mode resumes
             # from the channel checkpoint instead of revisiting older channel history.
             scope = {"reply_to": topic_id} if forum and topic_id != 1 else {}
@@ -1001,7 +1183,7 @@ class TelegramDownloader:
                 high_id = max(high_id, message.id)
                 if message.id > last_id:
                     complete = await process_media(message, folder) and complete
-                if self.cancelled or (file_limit and count >= file_limit):
+                if self.cancelled or (file_limit and count + len(held_reviews) >= file_limit):
                     break
 
                 replies = getattr(message, "replies", None)
@@ -1048,13 +1230,14 @@ class TelegramDownloader:
                         thread_id = (getattr(reply, "reply_to_top_id", None)
                                      or getattr(reply, "reply_to_msg_id", None))
                         if comment.chat_id != marked_group_id or thread_id != root.id:
+                            had_failures = True
                             record_issue('discussion_scope_mismatch', level='WARNING')
                             thread["complete"] = False
                             continue
                         comment_high = max(comment_high, comment.id)
                         thread["high"] = comment_high
                         thread["complete"] = await process_media(comment, target, thread) and thread["complete"]
-                        if self.cancelled or (file_limit and count >= file_limit):
+                        if self.cancelled or (file_limit and count + len(held_reviews) >= file_limit):
                             break
                     thread["enumerated"] = True
                     finish_thread(thread)
@@ -1062,6 +1245,9 @@ class TelegramDownloader:
                         complete = False
                         on_log(f"Discussion for post {message.id} was incomplete; its sync was not advanced.")
                 except Exception as error:
+                    had_failures = True
+                    if isinstance(error, CatalogError):
+                        raise
                     record_issue('discussion_load_failed', error)
                     if thread is not None:
                         thread["complete"] = False
@@ -1072,11 +1258,12 @@ class TelegramDownloader:
                     complete = False
                     on_log(f"⚠ Could not load discussion for post {message.id}. "
                            "Check group access, connection and folder permissions; its sync was not advanced.")
-                if self.cancelled or (file_limit and count >= file_limit):
+                if self.cancelled or (file_limit and count + len(held_reviews) >= file_limit):
                     break
 
         watcher = asyncio.create_task(watch_cancel())
-        scan_task = asyncio.create_task(scan() if retry_items is None else scan_retries())
+        scan_task = asyncio.create_task(scan() if recorded_items is None else scan_retries())
+        scan_error = None
         try:
             try:
                 await scan_task
@@ -1086,6 +1273,8 @@ class TelegramDownloader:
                 complete = False
             while pending:
                 await reap(wait=True)
+        except Exception as error:
+            scan_error = error
         finally:
             watcher.cancel()
             if not scan_task.done():
@@ -1094,9 +1283,29 @@ class TelegramDownloader:
                 task.cancel()
             await asyncio.gather(watcher, scan_task, *pending, return_exceptions=True)
             pending.clear()
+            for catalog in catalogs.values():
+                try:
+                    catalog.close()
+                except Exception as error:
+                    record_issue('media_catalog_failed', error)
 
-        if file_limit and count >= file_limit:
-            on_log(f"🎯 Reached target of {file_limit} files. Stopping.")
+        if scan_error is not None:
+            # A catalog/scan error must not hide files committed before it occurred.
+            if isinstance(scan_error, CatalogError):
+                for callback in (lambda: on_done(count, skipped), lambda: notify('scope_incomplete')):
+                    try:
+                        callback()
+                    except Exception as error:
+                        record_issue('download_failed', error)
+            raise scan_error
+
+        held_reviews.intersection_update(self._reviews())
+        if not had_failures and not held_reviews and not self.cancelled and storage_errno is None:
+            complete = True
+
+        if file_limit and count + len(held_reviews) >= file_limit:
+            on_log(f"Selected scope includes {len(held_reviews)} videos awaiting review." if held_reviews
+                   else f"🎯 Reached target of {file_limit} files. Stopping.")
         if include_discussions and not seen_discussions and complete and not self.cancelled:
             on_log("No post discussions with replies were found in this download scope.")
 
@@ -1118,7 +1327,8 @@ class TelegramDownloader:
         if not complete or self.cancelled:
             on_log("Download stopped; unfinished scopes kept their previous sync positions.")
         on_done(count, skipped)
-        status = "cancelled" if self.cancelled else ("complete" if complete else "incomplete")
+        status = ("cancelled" if self.cancelled else "complete" if complete else
+                  "review" if held_reviews and not had_failures else "incomplete")
         notify("scope_" + status)
         return status
 
