@@ -17,6 +17,7 @@ from downloader import (
 from telethon import utils
 from history import load_history, save_history
 from diagnostics import record_issue, observe_future, async_exception_handler, open_diagnostics_folder
+from media_catalog import CatalogError
 
 ctk.set_appearance_mode("system")
 ctk.set_default_color_theme("blue")
@@ -77,7 +78,8 @@ class App(ctk.CTk):
         self._restoring = False
         self._refresh_layout()
         for variable in [self.folder_path, self.limit_mode, self.reverse, self.all_media,
-                         self.include_discussions, self.parallel_downloads, *self.media_checks.values()]:
+                         self.include_discussions, self.parallel_downloads, self.check_duplicate_videos,
+                         *self.media_checks.values()]:
             variable.trace_add("write", self._queue_preferences)
         for entry in (self.custom_ext, self.custom_limit, self.cutoff_date):
             entry.bind("<KeyRelease>", self._queue_preferences, add="+")
@@ -250,6 +252,13 @@ class App(ctk.CTk):
         self.parallel_hint = ctk.CTkLabel(settings, text="Files at once · More files share your connection and drive",
             wraplength=280, justify="left", anchor="w")
         self.parallel_hint.pack(fill="x", padx=12, pady=(0, 6))
+        self.check_duplicate_videos = ctk.BooleanVar(value=True)
+        self.duplicate_toggle = ctk.CTkCheckBox(settings, text="Check repeated videos",
+            variable=self.check_duplicate_videos)
+        self.duplicate_toggle.pack(anchor="w", padx=12, pady=(4, 0))
+        self.duplicate_hint = ctk.CTkLabel(settings,
+            text="Same file ID: skip · Equal byte size: review", anchor="w", justify="left", wraplength=280)
+        self.duplicate_hint.pack(fill="x", padx=12, pady=(0, 8))
         ctk.CTkLabel(settings, text="Media types").pack(anchor="w", padx=12, pady=(8, 0))
         quick_row = ctk.CTkFrame(settings, fg_color="transparent")
         quick_row.pack(fill="x", padx=8)
@@ -349,7 +358,7 @@ class App(ctk.CTk):
         tools.grid(row=0, column=0, sticky="ew", padx=4)
         tools.grid_columnconfigure(0, weight=1)
         self.downloads_view = ctk.CTkSegmentedButton(tools,
-            values=["Active files", "Failed files"], command=lambda _value: self._refresh_download_rows())
+            values=["Active files", "Failed files", "Needs review"], command=lambda _value: self._refresh_download_rows())
         self.downloads_view.grid(row=0, column=0, sticky="w")
         self.downloads_view.set("Active files")
         download_actions = ctk.CTkFrame(tools, fg_color="transparent")
@@ -360,6 +369,10 @@ class App(ctk.CTk):
         self.clear_failed_btn = ctk.CTkButton(download_actions, text="Clear failed", width=95,
             state="disabled", command=self.clear_failed_downloads)
         self.clear_failed_btn.pack(side="right", padx=4)
+        self.review_download_btn = ctk.CTkButton(download_actions, text="Download selected", width=130,
+            state="disabled", command=lambda: self.resolve_selected_videos('download'))
+        self.review_skip_btn = ctk.CTkButton(download_actions, text="Skip selected", width=105,
+            state="disabled", command=lambda: self.resolve_selected_videos('skip'))
         self.downloads_status = ctk.CTkLabel(downloads_tab, text="Start a download to see each file here",
             anchor="w", justify="left")
         self.downloads_status.grid(row=1, column=0, sticky="ew", padx=4)
@@ -370,7 +383,8 @@ class App(ctk.CTk):
         table.grid_rowconfigure(0, weight=1)
         columns = ("file", "source", "progress", "speed", "eta", "status")
         self.downloads_table = ttk.Treeview(table, columns=columns, show="headings",
-            height=1, selectmode="browse", style="Downloads.Treeview")
+            height=1, selectmode="extended", style="Downloads.Treeview")
+        self.downloads_table.bind('<<TreeviewSelect>>', lambda _event: self._update_review_buttons())
         for column, label, width in zip(columns,
                 ("File", "Source", "Progress", "Speed", "ETA", "Status"), (220, 200, 180, 90, 85, 220)):
             self.downloads_table.heading(column, text=label, anchor="w")
@@ -390,6 +404,8 @@ class App(ctk.CTk):
         self._live_files = []
         self._failed_files = []
         self._failed_count = 0
+        self._review_files = []
+        self._review_count = 0
         self._download_refresh_job = None
         self._download_row_values = {}
         self._downloads_appearance = None
@@ -521,7 +537,7 @@ class App(ctk.CTk):
         parallel = saved.get("parallel_downloads")
         if parallel in PARALLEL_DOWNLOAD_VALUES:
             self.parallel_downloads.set(parallel)
-        for name in ("reverse", "all_media", "remember_connection", "include_discussions"):
+        for name in ("reverse", "all_media", "remember_connection", "include_discussions", "check_duplicate_videos"):
             if type(saved.get(name)) is bool:
                 getattr(self, name).set(saved[name])
         media = saved.get("media", {})
@@ -541,7 +557,7 @@ class App(ctk.CTk):
         saved = {name: getattr(self, name).get() for name in (
             "folder_path", "custom_ext", "custom_limit", "cutoff_date",
             "limit_mode", "reverse", "all_media", "remember_connection", "include_discussions",
-            "parallel_downloads")}
+            "parallel_downloads", "check_duplicate_videos")}
         saved["media"] = {name: variable.get() for name, variable in self.media_checks.items()}
         saved["pane_weights"] = self._pane_weights
         saved["split_weights"] = self._split_weights
@@ -654,7 +670,9 @@ class App(ctk.CTk):
         # Outer paddings total 50; leave a small allowance for DPI rounding.
         available = max(0, (self.winfo_height() - header - self.footer.winfo_height()) / scale - 56)
         self.grid_rowconfigure(1, weight=1, minsize=int(min(280, available) * scale))
-        has_rows = bool(self._failed_count) if self.downloads_view.get() == "Failed files" else bool(self._live_files)
+        view = self.downloads_view.get()
+        has_rows = (bool(self._review_count) if view == 'Needs review' else
+                    bool(self._failed_count) if view == "Failed files" else bool(self._live_files))
         default = 170 if (self.activity_tabs.get() == "Downloads"
             and not self.busy and not has_rows) else 230
         height = self._fit_activity_height(available, self._activity_height or default)
@@ -773,7 +791,8 @@ class App(ctk.CTk):
             max(100, topic_width - 40), self._source_title_font.measure), wraplength=0)
         for label in (self.topic_status, self.topic_empty, self.topic_count):
             label.configure(wraplength=max(200, topic_width - 40))
-        for label in (self.discussions_hint, self.sender_status, self.parallel_hint, self.settings_summary):
+        for label in (self.discussions_hint, self.sender_status, self.parallel_hint,
+                      self.duplicate_hint, self.settings_summary):
             label.configure(wraplength=max(200, _settings_width - 48))
         self._refresh_activity_layout()
         self.after_idle(self._refresh_activity_layout)
@@ -1346,6 +1365,9 @@ class App(ctk.CTk):
         if "failed_files" in details:
             self._failed_files = details["failed_files"]
         self._failed_count = details.get("failed_count", self._failed_count)
+        if 'review_files' in details:
+            self._review_files = details['review_files']
+        self._review_count = details.get('review_count', self._review_count)
         if self._download_refresh_job is None:
             self._download_refresh_job = self.after(250, self._refresh_download_rows)
 
@@ -1364,9 +1386,13 @@ class App(ctk.CTk):
             style.map("Downloads.Treeview", background=[("selected", "#245b95")],
                       foreground=[("selected", "#ffffff")])
             self.downloads_table.tag_configure("failed", foreground="#ffaaa0" if dark else "#a22020")
+            self.downloads_table.tag_configure('review', foreground='#f4c170' if dark else '#885600')
         live = {item["file_id"]: item for item in self._live_files}
         failed_view = self.downloads_view.get() == "Failed files"
-        items = [live.get(item["file_id"], item) for item in self._failed_files] if failed_view else list(live.values())
+        review_view = self.downloads_view.get() == 'Needs review'
+        rows = self._review_files if review_view else self._failed_files
+        items = [live.get(item["file_id"], item) for item in rows] if failed_view or review_view else list(live.values())
+        self.downloads_table.heading('progress', text='Size (bytes)' if review_view else 'Progress')
         wanted = set()
         labels = {"starting": "Starting", "downloading": "Downloading", "paused": "Paused",
             "retrying": "Automatic retry", "rate_limited": "Waiting for Telegram", "cancelling": "Cancelling"}
@@ -1374,18 +1400,21 @@ class App(ctk.CTk):
             key = item["file_id"]
             wanted.add(key)
             state = item["state"]
-            if state != "failed" and (self.downloader.cancelled or self.downloader.paused):
+            if state not in ("failed", 'needs_review') and (self.downloader.cancelled or self.downloader.paused):
                 state = "cancelling" if self.downloader.cancelled else "paused"
             total, received = item.get("total"), item.get("received", 0)
             progress = (f"{min(received / total, 1):.0%} · {format_bytes(received)} / {format_bytes(total)}"
                         if total else f"{format_bytes(received)} / size unknown")
+            if state == 'needs_review':
+                progress = f'{total:,} B'
             speed = item.get("speed", 0) if state == "downloading" else 0
-            status = item.get("reason", "Download failed") if state == "failed" else labels.get(state, state)
+            status = item.get("reason", "Needs review") if state in ("failed", 'needs_review') else labels.get(state, state)
             if state in ("starting", "retrying", "downloading") and item.get("attempt", 1) > 1:
                 status += f" · Attempt {item['attempt']}/5"
             values = (item["filename"], item.get("source", ""), progress,
-                      f"{format_bytes(speed)}/s", format_eta(item.get("eta") if speed else None), status)
-            tags = ("failed",) if state == "failed" else ()
+                      'Not downloaded' if state == 'needs_review' else f"{format_bytes(speed)}/s",
+                      format_eta(item.get("eta") if speed else None), status)
+            tags = ("failed",) if state == "failed" else ('review',) if state == 'needs_review' else ()
             if key not in self._download_row_values:
                 self.downloads_table.insert("", "end", iid=key, values=values, tags=tags)
             elif self._download_row_values[key] != (values, tags):
@@ -1398,11 +1427,24 @@ class App(ctk.CTk):
         self.retry_failed_btn.configure(state="normal" if enabled else "disabled",
                                        text=f"Retry failed only ({self._failed_count})" if self._failed_count else "Retry failed only")
         self.clear_failed_btn.configure(state="normal" if enabled else "disabled")
-        text = f"{len(live)} active · {self._failed_count} failed"
+        for button in (self.retry_failed_btn, self.clear_failed_btn):
+            if failed_view:
+                button.pack(side='right', padx=4)
+            else:
+                button.pack_forget()
+        for button in (self.review_download_btn, self.review_skip_btn):
+            if review_view:
+                button.pack(side='right', padx=4)
+            else:
+                button.pack_forget()
+        self._update_review_buttons()
+        text = f"{len(live)} active · {self._failed_count} failed · {self._review_count} review"
         if failed_view and self._failed_count > len(items):
             text += f" · Showing latest {len(items)} failures; Retry includes all"
+        elif review_view and self._review_count > len(items):
+            text += f' · Showing latest {len(items)}; resolve selected rows to see more'
         elif not items:
-            text += (" · No failed files" if failed_view else
+            text += (' · No videos need review' if review_view else " · No failed files" if failed_view else
                      " · Finding matching media or waiting for transfers" if self.busy else " · No active transfers")
         self.downloads_status.configure(text=text)
         if items:
@@ -1410,16 +1452,30 @@ class App(ctk.CTk):
             self.downloads_table_frame.grid()
         else:
             self.downloads_table_frame.grid_remove()
-            message = ("No failed files in this session" if failed_view else
+            message = ('No videos need review' if review_view else "No failed files in this session" if failed_view else
                        "Finding matching files…" if self.busy else
                        "No active transfers · Completed files are saved in your download folder")
             self.downloads_empty.configure(text=message)
             self.downloads_empty.grid(row=2, column=0, sticky="nsew", padx=8, pady=4)
-        if failed_view:
+        if failed_view or review_view:
+            self.downloads_hint.configure(text=(
+                'Equal byte size does not prove identical content. Select rows to download or skip.' if review_view else
+                "Retry uses the listed files' original sources, filters and folders. Failed list lasts until the app closes."))
             self.downloads_hint.grid()
         else:
             self.downloads_hint.grid_remove()
         self._refresh_activity_layout()
+
+    def _selected_review_keys(self):
+        if self.downloads_view.get() != 'Needs review':
+            return ()
+        known = {item['file_id'] for item in self._review_files}
+        return tuple(key for key in self.downloads_table.selection() if key in known)
+
+    def _update_review_buttons(self):
+        enabled = not self.busy and bool(self._selected_review_keys())
+        for button in (self.review_download_btn, self.review_skip_btn):
+            button.configure(state='normal' if enabled else 'disabled')
 
     def clear_failed_downloads(self):
         if self.busy or self.downloader is None:
@@ -1430,7 +1486,7 @@ class App(ctk.CTk):
         self.log("Cleared the failed-file list for this session. Saved files are unchanged.")
 
     def _render_transfer(self, details):
-        if "files" in details or "failed_files" in details:
+        if "files" in details or "failed_files" in details or 'review_files' in details:
             self._queue_download_rows(details)
         previous = self._last_transfer
         if details.get("state") == "rate_update":
@@ -1445,6 +1501,8 @@ class App(ctk.CTk):
                   "cancelling": "Cancelling", "skipping": "Already downloaded",
                   "retrying": "Retrying file", "failed": "Download failed",
                   "rate_limited": "Waiting for Telegram",
+                  'needs_review': 'Video held for size review', 'review': 'Videos awaiting review',
+                  'scope_review': 'Videos awaiting review', 'review_choices': 'Review choices saved',
                   "storage_full": "Storage full · Free space or choose another drive",
                   "scope_storage_full": "Storage full · Free space or choose another drive",
                   "file_complete": "File saved", "scope_complete": "Selected source complete",
@@ -1473,10 +1531,13 @@ class App(ctk.CTk):
         if details.get("attempt", 1) > 1:
             metrics += f"  |  Attempt {details['attempt']}/5"
         counts = f"{downloaded} downloaded · {skipped} skipped"
+        if self._review_count:
+            counts += f' · {self._review_count} review'
         if "parallel_limit" in details:
             combined = details.get("aggregate_speed", 0)
             if state in ("paused", "resuming", "cancelling", "rate_limited", "cancelled",
                          "complete", "incomplete", "scope_complete", "scope_cancelled", "scope_incomplete",
+                         'review', 'scope_review', 'review_choices',
                          "storage_full", "scope_storage_full"):
                 combined = 0
             counts += (f" · {details.get('active', 0)}/{details['parallel_limit']} active"
@@ -1484,9 +1545,10 @@ class App(ctk.CTk):
         self.transfer_metrics.configure(text=f"{metrics}\n{counts}")
         self.transfer_summary.configure(text=counts)
 
-    def _begin_download_ui(self, parallel_downloads, retry=False):
+    def _begin_download_ui(self, parallel_downloads, retry=False, review=False):
         record_issue('download_started', level='INFO', parallel_downloads=parallel_downloads)
-        self.log("Retrying failed files in their original locations..." if retry
+        self.log('Processing selected videos in their original locations...' if review else
+                 "Retrying failed files in their original locations..." if retry
                  else "Starting download for the selected channel/topic...")
         self.busy = True
         self.sync_reset_btn.configure(state="disabled")
@@ -1511,6 +1573,7 @@ class App(ctk.CTk):
         self.sender_find.configure(state="disabled")
         self.discussions_toggle.configure(state="disabled")
         self.parallel_menu.configure(state="disabled")
+        self.duplicate_toggle.configure(state='disabled')
         for _var, check in self.topic_checks.values():
             check.configure(state="disabled")
 
@@ -1529,6 +1592,7 @@ class App(ctk.CTk):
         self.sender_toggle.configure(state="normal")
         self.sender_find.configure(state="normal")
         self.parallel_menu.configure(state="normal")
+        self.duplicate_toggle.configure(state='normal')
         self.discussions_toggle.configure(
             state="normal" if getattr(getattr(selected, "entity", None), "broadcast", False) else "disabled")
         self.topic_search.configure(state="normal" if self.topics else "disabled")
@@ -1543,18 +1607,65 @@ class App(ctk.CTk):
         self._live_files = []
         if self._failed_count:
             self.downloads_view.set("Failed files")
+        elif self._review_count:
+            self.downloads_view.set('Needs review')
         self._refresh_download_rows()
 
     def retry_failed_downloads(self):
         if self.busy or self.downloader is None or not self._failed_count:
             return
+        self._run_recorded_ui()
+
+    def resolve_selected_videos(self, action):
+        if self.busy or self.downloader is None:
+            return
+        keys = self._selected_review_keys()
+        if not keys:
+            return
+        if action == 'download':
+            self._run_recorded_ui(keys)
+        elif action == 'skip':
+            self._skip_reviewed_ui(keys)
+
+    def _skip_reviewed_ui(self, keys):
+        raw = self.parallel_downloads.get()
+        parallel = int(raw) if raw in PARALLEL_DOWNLOAD_VALUES else DEFAULT_PARALLEL_DOWNLOADS
+        self._begin_download_ui(parallel, review=True)
+        self.transfer_scope.configure(text='Skip selected messages · Original topics and folders')
+        self.start_btn.configure(state='disabled')
+        self.pause_btn.configure(state='disabled')
+        self.cancel_btn.configure(state='disabled')
+        totals = dict(downloaded=0, skipped=0)
+        def transfer(details):
+            totals.update(downloaded=details['downloaded'], skipped=details['skipped'])
+            self.after(0, self._render_transfer, details)
+        async def run():
+            try:
+                count = await self.downloader.skip_reviewed(keys, self.log, on_transfer=transfer)
+                self.after(0, lambda: self.progress_label.configure(text=f'Skipped {count} selected messages'))
+                self.after(0, self._render_transfer, dict(totals, state='review_choices'))
+            except Exception as error:
+                self._show_download_failure(error, totals)
+            finally:
+                self.after(0, self._finish_download_ui)
+                self.after(0, lambda: self.downloads_view.set('Needs review'))
+                self.after(0, self._refresh_download_rows)
+        observe_future(asyncio.run_coroutine_threadsafe(run(), self.loop))
+
+    def _run_recorded_ui(self, review_keys=None):
+        is_review = review_keys is not None
+        if self.busy or self.downloader is None:
+            return
         raw_parallel = self.parallel_downloads.get()
         if raw_parallel not in PARALLEL_DOWNLOAD_VALUES:
             self.progress_label.configure(text=f"Choose 1–{MAX_PARALLEL_DOWNLOADS} parallel downloads")
             return
-        retry_count = self._failed_count
-        self._begin_download_ui(int(raw_parallel), retry=True)
-        self.transfer_scope.configure(text="Retry failed files · Original sources, filters and folders")
+        retry_count = len(review_keys) if is_review else self._failed_count
+        if not retry_count:
+            return
+        action_name = 'Review download' if is_review else 'Retry'
+        self._begin_download_ui(int(raw_parallel), retry=not is_review, review=is_review)
+        self.transfer_scope.configure(text=f'{action_name} · Original sources, filters and folders')
         self.progress.configure(mode="indeterminate")
         self.progress.set(0)
         self.progress.start()
@@ -1564,21 +1675,26 @@ class App(ctk.CTk):
         totals = {"downloaded": 0, "skipped": 0}
         def progress(count, skipped, _fraction):
             self.after(0, lambda: self.progress_label.configure(
-                text=f"Retry · {count} downloaded · {skipped} already present"))
+                text=f"{action_name} · {count} downloaded · {skipped} skipped"))
             self.after(0, lambda: self.progress.set(min((count + skipped) / retry_count, 1.0)))
         def transfer(details):
             self.after(0, self._render_transfer, details)
         def done(count, skipped):
             totals.update(downloaded=count, skipped=skipped)
         def scope_done(channel, folder, count, skipped):
-            save_history(getattr(channel, "name", "Channel") + " / Failed-file retry", folder, count)
+            label = 'Reviewed download' if is_review else 'Failed-file retry'
+            save_history(getattr(channel, "name", "Channel") + ' / ' + label, folder, count)
             self.after(0, self._load_history_tab)
         async def run():
             try:
-                result = await self.downloader.retry_failed(progress, self.log, done,
-                    on_transfer=transfer, parallel_downloads=int(raw_parallel),
-                    reset_controls=False, on_scope_done=scope_done)
-                self.after(0, lambda: self.progress_label.configure(text=f"Retry {result}"))
+                arguments = dict(on_transfer=transfer, parallel_downloads=int(raw_parallel),
+                                 reset_controls=False, on_scope_done=scope_done)
+                if is_review:
+                    result = await self.downloader.download_reviewed(review_keys, progress, self.log, done, **arguments)
+                else:
+                    result = await self.downloader.retry_failed(progress, self.log, done, **arguments)
+                self.after(0, lambda: self.progress_label.configure(text=(
+                    'Videos await review · Open Downloads' if result == 'review' else f'{action_name} {result}')))
                 if result == "complete":
                     self.after(0, lambda: self.progress.set(1))
                 self.after(0, self._render_transfer, dict(totals, state=result))
@@ -1599,6 +1715,10 @@ class App(ctk.CTk):
             record_issue('download_storage_full', error)
             message = storage_full_message(error.errno)
             state = "storage_full"
+        elif isinstance(error, CatalogError):
+            record_issue('media_catalog_failed', error)
+            message = 'Duplicate checks unavailable · Turn off Check repeated videos to continue'
+            state = 'failed'
         else:
             record_issue('download_failed', error)
             message = "Download failed · Check connection and local file permissions"
@@ -1619,6 +1739,7 @@ class App(ctk.CTk):
             self.progress_label.configure(text=f"Choose 1–{MAX_PARALLEL_DOWNLOADS} parallel downloads")
             return
         parallel_downloads = int(raw_parallel)
+        check_duplicate_videos = bool(self.check_duplicate_videos.get())
         include_discussions = bool(self.include_discussions.get()
                                    and getattr(selected.entity, "broadcast", False))
         sender_id = self.sender_id if self.sender_filter.get() else None
@@ -1725,14 +1846,16 @@ class App(ctk.CTk):
                         reverse, on_progress, self.log, done, topic_id=current_topic,
                         reset_controls=False, cutoff_date=cutoff_date, on_transfer=on_transfer,
                         sender_id=sender_id, include_discussions=include_discussions,
-                        parallel_downloads=parallel_downloads)
+                        parallel_downloads=parallel_downloads, check_duplicate_videos=check_duplicate_videos)
                     if result != "complete":
-                        status = result
+                        if result != 'review' or status == 'complete':
+                            status = result
                         if result == "cancelled":
                             break
                 if status == "complete":
                     self.after(0, lambda: self.progress.set(1))
-                self.after(0, lambda: self.progress_label.configure(text=f"Download {status}"))
+                self.after(0, lambda: self.progress_label.configure(text=(
+                    'Videos await review · Open Downloads' if status == 'review' else f'Download {status}')))
                 self.after(0, self._render_transfer, dict(totals, state=status))
                 record_issue('download_finished', level='INFO' if status == 'complete' else 'WARNING',
                              result=status, **totals)
@@ -1748,6 +1871,8 @@ class App(ctk.CTk):
                     self.log(message + ". Free space before retrying; unfinished sync was retained.")
                     self.after(0, lambda text=message: self.progress_label.configure(text=text))
                     self.after(0, self._render_transfer, dict(totals, state="storage_full"))
+                elif isinstance(error, CatalogError):
+                    self._show_download_failure(error, totals)
                 else:
                     record_issue('download_failed', error)
                     self.log("❌ Download failed. Check connection and local file permissions.")

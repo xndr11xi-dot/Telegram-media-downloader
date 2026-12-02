@@ -20,7 +20,7 @@ import uuid
 DIRECTORY = Path(__file__).resolve().parent / '.telegram-downloader' / 'diagnostics'
 MAX_BYTES = 256 * 1024
 BACKUP_COUNT = 3
-SOURCE_FILES = {'app.py', 'downloader.py', 'main.py', 'local_data.py', 'history.py', 'diagnostics.py'}
+SOURCE_FILES = {'app.py', 'downloader.py', 'main.py', 'local_data.py', 'history.py', 'diagnostics.py', 'media_catalog.py'}
 EVENTS = {
     'application_started', 'application_closed', 'application_exit_incomplete',
     'application_failed', 'application_interrupted', 'unclean_exit_detected',
@@ -36,7 +36,7 @@ EVENTS = {
     'local_json_invalid', 'local_json_wrong_type', 'download_started',
     'download_finished', 'download_paused', 'download_resumed', 'download_cancelled',
     'diagnostics_open_failed', 'diagnostic_state_failed', 'unclassified_issue',
-    'download_storage_full', 'partial_cleanup_failed', 'transfer_engine_ready',
+    'download_storage_full', 'partial_cleanup_failed', 'transfer_engine_ready', 'media_catalog_failed',
 }
 _manager = None
 
@@ -135,7 +135,7 @@ def _safe_record(event, error=None, tb=None, **details):
             entry[key] = value
     if type(details.get('active_job')) is bool:
         entry['active_job'] = details['active_job']
-    if details.get('result') in ('complete', 'incomplete', 'cancelled', 'failed'):
+    if details.get('result') in ('complete', 'incomplete', 'cancelled', 'failed', 'review'):
         entry['result'] = details['result']
     if details.get('crypto_backend') in ('cryptg', 'libssl', 'python'):
         entry['crypto_backend'] = details['crypto_backend']

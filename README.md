@@ -202,6 +202,81 @@ scans are not added as new failed-file records; use Start download again for
 those cases. This list is held in memory and is never written to the repository,
 preferences, history or diagnostic logs.
 
+## Repeated videos and size review
+
+**Check repeated videos** is on by default and remembered between launches. It
+checks videos before transferring their media, within the same channel/topic and
+destination folder. Discussion folders have their own inventory. It does not
+scan older Telegram history outside the selected download scope.
+
+- A matching Telegram video document ID and exact byte size can be skipped
+  automatically when a previously verified local copy still exists unchanged.
+  Deleted, replaced or edited copies cannot prove a duplicate. Parallel transfers
+  wait for a matching in-flight file to finish before deciding whether to skip.
+- A different or unverified document ID with the **same exact byte size** as an
+  existing video is held in **Activity → Downloads → Needs review**, without
+  downloading that candidate's media. Equal size alone does not prove identical
+  content. Existing videos from before this feature are compared by size; their
+  filenames are not used to guess Telegram document IDs.
+
+Needs review shows the candidate's size in bytes and the matching local filename.
+Select rows (Command-click or Shift-click on macOS), then choose **Download
+selected** to keep those videos too, or **Skip selected** to remember a skip for
+those specific messages. Neither action deletes existing files. Download selected
+uses each record's original source, filters and folder, even if the current
+selection has changed. The current parallel-download setting controls concurrency.
+The table shows the latest 100 candidates; resolve rows to expose earlier ones.
+
+Unique videos can continue downloading while candidates await review. Held
+candidates count toward a Custom/Last file limit, so review does not broaden that
+scope. With post discussions enabled, the limit still counts parent posts.
+Unresolved candidates keep the affected sync checkpoint from advancing. Review
+actions themselves never advance sync; run the original scope again after making
+your choices to finish its sync safely.
+
+Verified identities and explicit choices are saved privately in
+`.telegram-downloader/media-catalog.sqlite3`, with restricted local permissions
+and Git ignore rules. The catalog stores file metadata and review choices, never
+Telegram credentials, access hashes or file references. It checks local file
+metadata without reading video contents. Pending review rows are session-only;
+after restarting, rerun the original scope to rebuild them. Explicit choices
+persist per message, document ID, size and destination, rather than treating every
+equal-size video as identical.
+
+Uncheck the option to use the usual filename-based behavior. This also lets you
+reconsider a manually skipped message using a Custom/date scope or reset sync.
+Reset saved sync does not clear review choices. No existing duplicate files are
+automatically removed, and re-encoded videos with different IDs and sizes are
+not identified by these checks.
+
+### macOS duplicate-review checks
+
+1. Use a temporary destination and a small, known video. Enable only Videos and
+   Check repeated videos. Download a small scope containing two posts that share
+   the same Telegram video. One copy should be saved and the repeated ID should
+   be logged as skipped. Test with parallel downloads enabled too.
+2. To exercise size review with an older library, copy one app-created topic or
+   channel folder into a temporary test destination and rename a small video in
+   the copied folder to `comparison.mp4`. Select that temporary destination and
+   the original source/topic. Use a date/order and small Custom limit that includes
+   the known post. The copy has no verified catalog identity in its new folder;
+   the candidate should appear in Needs review before transferring media.
+3. Check the exact byte size and matching filename. Download selected should save
+   the normal message-named video and retain `comparison.mp4`. Repeat in a separate
+   temporary folder and choose Skip selected: no new media should be saved.
+   Restart and rerun that scope; the selected message's skip should be remembered.
+4. With multiple candidates, select only some rows. Only those rows should be
+   resolved. Change the current source/path before Download selected and confirm
+   it still uses the original destination. Pause, resume and cancel a review
+   download; completed files should remain and temporary partial files disappear.
+5. Check separate topics and selected-post discussions. A saved video in another
+   topic/folder must not cause an automatic cross-folder skip. Leave a candidate
+   unresolved, restart, and rerun its original scope: it should return for review.
+6. Resize the window and switch Active files / Failed files / Needs review. Review
+   actions should appear only in Needs review, stay disabled without a selection
+   or during another job, and leave the footer controls accessible. Confirm the
+   Check repeated videos preference survives a restart.
+
 ### macOS GUI checks
 
 1. Launch this feature branch, log in and download a few small files with 2–4
