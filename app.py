@@ -1,9 +1,10 @@
 import customtkinter as ctk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 import asyncio
 import threading
 import os
 import calendar
+from collections import deque
 from datetime import date, datetime, timezone
 from local_data import (
     read_json, write_json, load_connection_details, save_connection_details,
@@ -13,11 +14,15 @@ from downloader import (
     TelegramDownloader, group_folder, topic_folder, TopicFolderConflict, reset_channel_sync,
     is_storage_full, storage_full_message,
     DEFAULT_PARALLEL_DOWNLOADS, MAX_PARALLEL_DOWNLOADS, PARALLEL_DOWNLOAD_VALUES,
+    ConnectionUnavailable, LoginRequired, connection_failure,
 )
+from telethon.errors import SessionPasswordNeededError
 from telethon import utils
 from history import load_history, save_history
-from diagnostics import record_issue, observe_future, async_exception_handler, open_diagnostics_folder
+from diagnostics import (record_issue, observe_future, async_exception_handler, open_diagnostics_folder,
+                         source_revision, safe_error_label)
 from media_catalog import CatalogError
+from library import channel_rows, topic_rows, write_csv
 
 ctk.set_appearance_mode("system")
 ctk.set_default_color_theme("blue")
@@ -59,7 +64,10 @@ class App(ctk.CTk):
         self.topics = {}
         self.topic_generation = 0
         self.busy = False
+        self._connecting = False
+        self._needs_login = False
         self._normal_close_requested = False
+        self._init_download_updates()
         self._pane_weights = [1.0, 1.0, 1.0]
         self._split_weights = [1.0, 1.0]
         self._divider_drag = None
@@ -84,6 +92,8 @@ class App(ctk.CTk):
         for entry in (self.custom_ext, self.custom_limit, self.cutoff_date):
             entry.bind("<KeyRelease>", self._queue_preferences, add="+")
         self.protocol("WM_DELETE_WINDOW", self._close_window)
+        self.log('Application build: ' + source_revision())
+        self._ui_update_job = self.after(100, self._poll_download_updates)
 
     def _build(self):
         self.grid_columnconfigure(0, weight=1)
@@ -101,6 +111,9 @@ class App(ctk.CTk):
         self.account_toggle = ctk.CTkButton(heading, text="Hide login", width=100,
                                           command=self.toggle_account)
         self.account_toggle.pack(side="right")
+        self.reconnect_btn = ctk.CTkButton(heading, text='Reconnect', width=90,
+            state='disabled', command=self.reconnect)
+        self.reconnect_btn.pack(side='right', padx=(8, 0))
         ctk.CTkButton(heading, text="Reset layout", width=100,
                       command=self.reset_layout).pack(side="right", padx=8)
         self.account_fields = ctk.CTkFrame(account, fg_color="transparent")
@@ -158,9 +171,14 @@ class App(ctk.CTk):
         self.channels_panel.grid_propagate(False)
         self.channels_panel.grid_columnconfigure(0, weight=1)
         self.channels_panel.grid_rowconfigure(2, weight=1)
-        ctk.CTkLabel(self.channels_panel, text="Channels & groups",
-                     font=ctk.CTkFont(size=14, weight="bold")).grid(
-                         row=0, column=0, sticky="w", padx=12, pady=(12, 6))
+        channel_heading = ctk.CTkFrame(self.channels_panel, fg_color='transparent')
+        channel_heading.grid(row=0, column=0, sticky='ew', padx=12, pady=(12, 6))
+        channel_heading.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(channel_heading, text="Channels & groups",
+                     font=ctk.CTkFont(size=14, weight="bold")).grid(row=0, column=0, sticky='w')
+        self.export_channels_btn = ctk.CTkButton(channel_heading, text='Export…', width=66,
+            state='disabled', command=lambda: self.export_library('channels'))
+        self.export_channels_btn.grid(row=0, column=1, sticky='e', padx=(4, 0))
         self.channel_var = ctk.StringVar()
         self.channel_search = ctk.CTkComboBox(self.channels_panel, width=200,
             values=[], state="disabled", command=self.choose_channel_from_dropdown)
@@ -184,9 +202,15 @@ class App(ctk.CTk):
         self.topics_panel.grid_rowconfigure(4, weight=1)
         self._source_title_full = "Your library"
         self._source_title_font = ctk.CTkFont(size=18, weight="bold")
-        self.source_title = ctk.CTkLabel(self.topics_panel, text=self._source_title_full, anchor="w",
+        source_heading = ctk.CTkFrame(self.topics_panel, fg_color='transparent')
+        source_heading.grid(row=0, column=0, sticky='ew', padx=18, pady=(16, 4))
+        source_heading.grid_columnconfigure(0, weight=1)
+        self.source_title = ctk.CTkLabel(source_heading, text=self._source_title_full, anchor="w",
                                         font=self._source_title_font, height=28, wraplength=0)
-        self.source_title.grid(row=0, column=0, sticky="ew", padx=18, pady=(16, 4))
+        self.source_title.grid(row=0, column=0, sticky="ew")
+        self.export_topics_btn = ctk.CTkButton(source_heading, text='Export…', width=66,
+            state='disabled', command=lambda: self.export_library('topics'))
+        self.export_topics_btn.grid(row=0, column=1, sticky='e', padx=(4, 0))
         self.topic_var = ctk.StringVar(value="Choose a channel or group to get started.")
         self.topic_status = ctk.CTkLabel(self.topics_panel, textvariable=self.topic_var,
                                         anchor="w", justify="left", wraplength=300)
@@ -577,6 +601,9 @@ class App(ctk.CTk):
             self.after_cancel(self._preferences_job)
         self._save_preferences()
         self._normal_close_requested = True
+        if self._ui_update_job is not None:
+            self.after_cancel(self._ui_update_job)
+        self._flush_download_updates()
         self.destroy()
 
     def open_date_picker(self):
@@ -788,7 +815,7 @@ class App(ctk.CTk):
             _settings_width = topic_width
         self.channel_hint.configure(wraplength=max(200, channel_width - 36))
         self.source_title.configure(text=self._ellipsize(self._source_title_full,
-            max(100, topic_width - 40), self._source_title_font.measure), wraplength=0)
+            max(80, topic_width - 112), self._source_title_font.measure), wraplength=0)
         for label in (self.topic_status, self.topic_empty, self.topic_count):
             label.configure(wraplength=max(200, topic_width - 40))
         for label in (self.discussions_hint, self.sender_status, self.parallel_hint,
@@ -940,8 +967,59 @@ class App(ctk.CTk):
         if folder:
             self.folder_path.set(folder)
 
+    def _init_download_updates(self):
+        self._ui_update_lock = threading.Lock()
+        self._pending_transfer = None
+        self._pending_progress = None
+        self._pending_logs = deque(maxlen=1000)
+        self._dropped_logs = 0
+        self._ui_update_job = None
+
     def log(self, msg):
-        self.after(0, self._log_safe, msg)
+        # Worker callbacks never call Tk. A main-thread timer drains these batches.
+        with self._ui_update_lock:
+            if len(self._pending_logs) == self._pending_logs.maxlen:
+                self._dropped_logs += 1
+            self._pending_logs.append(msg)
+
+    def _submit_transfer(self, details):
+        details = dict(details)
+        with self._ui_update_lock:
+            if details.get('state') == 'rate_update' and self._pending_transfer:
+                details['state'] = self._pending_transfer.get('state', 'rate_update')
+            self._pending_transfer = {**(self._pending_transfer or {}), **details}
+            if details.get('state') in ('complete', 'incomplete', 'cancelled', 'failed', 'connection_lost', 'login_required',
+                                        'review', 'storage_full', 'review_choices'):
+                self._pending_progress = None
+
+    def _submit_progress(self, text, fraction):
+        with self._ui_update_lock:
+            self._pending_progress = text, min(fraction, 1.0)
+
+    def _flush_download_updates(self):
+        with self._ui_update_lock:
+            transfer, progress = self._pending_transfer, self._pending_progress
+            logs, dropped = list(self._pending_logs), self._dropped_logs
+            self._pending_transfer = self._pending_progress = None
+            self._pending_logs.clear()
+            self._dropped_logs = 0
+        if transfer is not None:
+            self._render_transfer(transfer)
+        if progress is not None:
+            self.progress_label.configure(text=progress[0])
+            self.progress.set(progress[1])
+        if logs:
+            if dropped:
+                logs.insert(0, f'… {dropped} earlier activity messages omitted from this view.')
+            self._log_safe('\n'.join(logs))
+
+    def _poll_download_updates(self):
+        self._ui_update_job = None
+        try:
+            self._flush_download_updates()
+        finally:
+            if not self._normal_close_requested:
+                self._ui_update_job = self.after(100, self._poll_download_updates)
 
     def report_callback_exception(self, exc_type, error, tb):
         record_issue('ui_callback_failed', error, tb=tb)
@@ -961,6 +1039,9 @@ class App(ctk.CTk):
     def _log_safe(self, msg):
         self.log_box.configure(state="normal")
         self.log_box.insert("end", msg + "\n")
+        excess = int(self.log_box.index('end-1c').split('.')[0]) - 5000
+        if excess > 0:
+            self.log_box.delete('1.0', f'{excess + 1}.0')
         self.log_box.see("end")
         self.log_box.configure(state="disabled")
 
@@ -977,50 +1058,70 @@ class App(ctk.CTk):
         self.history_box.configure(state="disabled")
 
     def login(self):
+        if self.busy or self._connecting:
+            return
         api_id   = self.api_id.get().strip()
         api_hash = self.api_hash.get().strip()
         phone    = self.phone.get().strip()
 
+        if self.downloader is not None:
+            original = (str(self.downloader._api_id), self.downloader._api_hash, self.downloader.phone)
+            if any(value and value != expected for value, expected in zip((api_id, api_hash, phone), original)):
+                self.log('Use the original account details to reconnect this app session.')
+                return
+            api_id, api_hash, phone = original
         if not api_id or not api_hash or not phone:
             self.log("❌ Please fill in API ID, API Hash and Phone first.")
             return
 
-        if self.downloader is not None:
-            self.log("Restart the app to retry login or switch accounts.")
-            return
         if not api_id.isdecimal() or int(api_id) <= 0:
             self.log("Enter a valid numeric API ID.")
             return
-        self.loop = asyncio.new_event_loop()
-        self.loop.set_exception_handler(async_exception_handler)
-        try:
-            self.downloader = TelegramDownloader(int(api_id), api_hash, phone)
-        except Exception as error:
-            record_issue('telegram_initialize_failed', error)
-            self.log("Could not initialize Telegram. Check local session permissions.")
-            self.loop.close()
-            self.loop = None
-            return
+        if self.downloader is None:
+            self.loop = asyncio.new_event_loop()
+            self.loop.set_exception_handler(async_exception_handler)
+            try:
+                self.downloader = TelegramDownloader(int(api_id), api_hash, phone)
+            except Exception as error:
+                record_issue('telegram_initialize_failed', error)
+                self.log("Could not initialize Telegram. Check local session permissions.")
+                self.loop.close()
+                self.loop = None
+                return
+            threading.Thread(target=self.loop.run_forever, daemon=True).start()
+        self._connecting = True
         self._login_credentials = (api_id, api_hash, phone)
         self.after(0, lambda: self.login_btn.configure(state="disabled"))
+        self.reconnect_btn.configure(state='disabled')
+        self.start_btn.configure(state='disabled')
         self.log("🔄 Connecting to Telegram...")
-        threading.Thread(target=self.loop.run_forever, daemon=True).start()
         observe_future(asyncio.run_coroutine_threadsafe(self._async_login(), self.loop))
 
     async def _async_login(self):
         try:
-            await self.downloader.client.connect()
-            if not await self.downloader.client.is_user_authorized():
+            if not await self.downloader.prepare_login():
                 await self.downloader.client.send_code_request(self.downloader.phone)
                 self.log("📱 OTP sent to your Telegram app! Enter it and click Submit OTP.")
                 self.downloader.otp_future = self.loop.create_future()
                 self.after(0, lambda: self.otp_btn.configure(state="normal"))
                 code = await self.downloader.otp_future
-                await self.downloader.client.sign_in(self.downloader.phone, code)
+                try:
+                    await self.downloader.client.sign_in(self.downloader.phone, code)
+                except SessionPasswordNeededError:
+                    password_future = self.loop.create_future()
+                    self.after(0, self._request_password, password_future)
+                    password = await password_future
+                    if password is None:
+                        self.log('Login cancelled. Click Log in to try again.')
+                        return
+                    await self.downloader.client.sign_in(password=password)
+                    password = None
+            await self.downloader.ensure_connection(verify=True)
 
             self.log("✅ Logged in successfully!")
             self.after(0, lambda: self.otp_btn.configure(state="disabled"))
             self.after(0, self._complete_authentication)
+            self.after(0, lambda: setattr(self, '_needs_login', False))
 
             channels = await self.downloader.get_channels()
             self.after(0, self._apply_channels, channels)
@@ -1028,13 +1129,76 @@ class App(ctk.CTk):
 
         except Exception as error:
             record_issue('login_failed', error)
-            self.log("❌ Login failed. Check credentials and account authentication settings.")
+            if is_storage_full(error):
+                self.log(storage_full_message(error.errno) + '. Free space before retrying login.')
+            elif not self._handle_connection_failure(error):
+                self.log("Login failed. Check the code/account details and local session permissions, then retry Log in.")
             self.after(0, lambda: self.login_btn.configure(state="normal"))
         finally:
+            self.after(0, self._finish_connection_ui)
             self.after(0, lambda: setattr(self, "_login_credentials", None))
             self.downloader.otp_future = None
             self.after(0, lambda: self.otp.delete(0, "end"))
             self.after(0, lambda: self.otp_btn.configure(state="disabled"))
+
+    def _request_password(self, future):
+        password = simpledialog.askstring('Telegram two-step verification',
+            'Enter your Telegram two-step verification password:', show='*', parent=self)
+        self.loop.call_soon_threadsafe(lambda: None if future.done() else future.set_result(password))
+
+    def _finish_connection_ui(self):
+        self._connecting = False
+        self.login_btn.configure(state='normal')
+        self.reconnect_btn.configure(state='normal' if self.downloader is not None and not self.busy else 'disabled')
+        selected = self.selected_channel()
+        ready = selected is not None and (not getattr(selected.entity, 'forum', False)
+            or any(var.get() for var, _check in self.topic_checks.values()))
+        ready = ready and (not self.sender_filter.get() or self.sender_id is not None)
+        self.start_btn.configure(state='normal' if ready and not self.busy and not self._needs_login else 'disabled')
+        self._refresh_download_rows()
+
+    def _connection_problem_ui(self, failure):
+        if isinstance(failure, LoginRequired):
+            self._needs_login = True
+            self.start_btn.configure(state='disabled')
+            if not self._account_visible:
+                self.toggle_account()
+        self.login_btn.configure(state='normal' if not self._connecting else 'disabled')
+        self.connection_status.configure(text=str(failure))
+        self.progress_label.configure(text=str(failure))
+
+    def _handle_connection_failure(self, error):
+        failure = connection_failure(error)
+        if failure is None:
+            return False
+        self.downloader.note_connection_failure(error)
+        self.log(str(failure))
+        self.after(0, self._connection_problem_ui, failure)
+        return True
+
+    def reconnect(self):
+        if self.busy or self._connecting or self.downloader is None:
+            return
+        self._connecting = True
+        self.reconnect_btn.configure(state='disabled')
+        self.login_btn.configure(state='disabled')
+        self.start_btn.configure(state='disabled')
+        self.progress_label.configure(text='Reconnecting to Telegram…')
+        async def run():
+            try:
+                await self.downloader.ensure_connection(force=True)
+                self.after(0, lambda: setattr(self, '_needs_login', False))
+                self.after(0, lambda: self.connection_status.configure(text='Connected to Telegram'))
+                self.after(0, lambda: self.progress_label.configure(text='Connected · Start or retry the previous scope'))
+                self.after(0, self._finish_download_ui)
+            except Exception as error:
+                if not self._handle_connection_failure(error):
+                    record_issue('telegram_connection_failed', error)
+                    self.log('Could not reconnect. Check your connection, then try Reconnect again.')
+                    self.after(0, lambda: self.progress_label.configure(text='Reconnect failed · Check connection and try again'))
+            finally:
+                self.after(0, self._finish_connection_ui)
+        observe_future(asyncio.run_coroutine_threadsafe(run(), self.loop))
 
     def submit_otp(self):
         code = self.otp.get().strip()
@@ -1062,6 +1226,7 @@ class App(ctk.CTk):
             button.pack(fill="x", padx=4, pady=3)
             self.channel_buttons[channel.id] = button
         self.sync_reset_btn.configure(state="normal" if channels else "disabled")
+        self.export_channels_btn.configure(state='normal' if channels else 'disabled')
         self.discussions_toggle.configure(state="disabled")
         self.channel_search.configure(state="normal" if channels else "disabled",
             values=[f"{'📢' if c.is_channel else '👥'} {c.name} [{c.id}]" for c in channels])
@@ -1163,6 +1328,7 @@ class App(ctk.CTk):
         selected = self.selected_channel()
         ready = bool(selected is not None and (count or not getattr(selected.entity, "forum", False)))
         ready = ready and (not self.sender_filter.get() or self.sender_id is not None)
+        ready = ready and not self._needs_login and not self._connecting
         self.start_btn.configure(state="normal" if ready and not self.busy else "disabled")
         if not self.busy:
             if self.sender_filter.get() and self.sender_id is None:
@@ -1170,6 +1336,30 @@ class App(ctk.CTk):
             else:
                 text = "Ready to download" if ready else "Choose at least one topic"
             self.progress_label.configure(text=text)
+
+    def export_library(self, kind):
+        selected = self.selected_channel()
+        if kind == 'channels':
+            rows = channel_rows(self.channels)
+        elif kind == 'topics' and selected is not None:
+            rows = topic_rows(selected, self.topics)
+        else:
+            return
+        if not rows:
+            self.progress_label.configure(text='Load a list before exporting')
+            return
+        path = filedialog.asksaveasfilename(parent=self, title='Export library list',
+            initialfile=f'telegram-{kind}.csv', defaultextension='.csv',
+            filetypes=[('CSV spreadsheet', '*.csv')])
+        if not path:
+            return
+        try:
+            write_csv(path, rows)
+        except (OSError, ValueError) as error:
+            record_issue('library_export_failed', error)
+            self.progress_label.configure(text='Could not export list · Check the destination')
+            return
+        self.progress_label.configure(text=f'Exported {len(rows)} {"channels / groups" if kind == "channels" else "topics"}')
 
     def select_topics(self, selected):
         if self.busy:
@@ -1199,6 +1389,7 @@ class App(ctk.CTk):
         self.topic_generation += 1
         generation = self.topic_generation
         self.topics = {}
+        self.export_topics_btn.configure(state='disabled')
         for _var, check in self.topic_checks.values():
             check.destroy()
         self.topic_checks = {}
@@ -1244,6 +1435,7 @@ class App(ctk.CTk):
             except Exception as error:
                 record_issue('topic_load_failed', error)
                 self.after(0, apply_topics, [], True)
+                self._handle_connection_failure(error)
         def apply_topics(topics, error):
             if generation != self.topic_generation:
                 return
@@ -1264,6 +1456,7 @@ class App(ctk.CTk):
             self.select_topics_btn.configure(state="normal")
             self.clear_topics_btn.configure(state="normal")
             self.topic_var.set("Choose one or more topics below.")
+            self.export_topics_btn.configure(state='normal')
             for label in self.topics:
                 var = ctk.BooleanVar(value=False)
                 check = ctk.CTkCheckBox(self.topic_list, text=label, variable=var, command=self.update_topic_count)
@@ -1338,6 +1531,7 @@ class App(ctk.CTk):
             except Exception as error:
                 record_issue('sender_lookup_failed', error)
                 self.after(0, apply, [], True)
+                self._handle_connection_failure(error)
         observe_future(asyncio.run_coroutine_threadsafe(lookup(), self.loop))
 
     def choose_sender(self, label):
@@ -1395,6 +1589,7 @@ class App(ctk.CTk):
         self.downloads_table.heading('progress', text='Size (bytes)' if review_view else 'Progress')
         wanted = set()
         labels = {"starting": "Starting", "downloading": "Downloading", "paused": "Paused",
+            'refreshing_reference': 'Refreshing media access',
             "retrying": "Automatic retry", "rate_limited": "Waiting for Telegram", "cancelling": "Cancelling"}
         for item in items:
             key = item["file_id"]
@@ -1423,7 +1618,7 @@ class App(ctk.CTk):
         for key in set(self._download_row_values) - wanted:
             self.downloads_table.delete(key)
             del self._download_row_values[key]
-        enabled = not self.busy and self._failed_count > 0
+        enabled = not self.busy and not self._connecting and not self._needs_login and self._failed_count > 0
         self.retry_failed_btn.configure(state="normal" if enabled else "disabled",
                                        text=f"Retry failed only ({self._failed_count})" if self._failed_count else "Retry failed only")
         self.clear_failed_btn.configure(state="normal" if enabled else "disabled")
@@ -1473,7 +1668,7 @@ class App(ctk.CTk):
         return tuple(key for key in self.downloads_table.selection() if key in known)
 
     def _update_review_buttons(self):
-        enabled = not self.busy and bool(self._selected_review_keys())
+        enabled = not self.busy and not self._connecting and not self._needs_login and bool(self._selected_review_keys())
         for button in (self.review_download_btn, self.review_skip_btn):
             button.configure(state='normal' if enabled else 'disabled')
 
@@ -1497,10 +1692,13 @@ class App(ctk.CTk):
         self._last_transfer.update(downloaded=downloaded, skipped=skipped)
         state = details.get("state", "scanning")
         states = {"scanning": "Scanning for matching media", "starting": "Starting file",
+                  'refreshing_reference': 'Refreshing media access',
                   "downloading": "Downloading", "paused": "Paused", "resuming": "Resuming",
                   "cancelling": "Cancelling", "skipping": "Already downloaded",
                   "retrying": "Retrying file", "failed": "Download failed",
                   "rate_limited": "Waiting for Telegram",
+                  'connection_lost': 'Connection lost · Reconnect, then start again',
+                  'login_required': 'Telegram login expired · Show login and log in again',
                   'needs_review': 'Video held for size review', 'review': 'Videos awaiting review',
                   'scope_review': 'Videos awaiting review', 'review_choices': 'Review choices saved',
                   "storage_full": "Storage full · Free space or choose another drive",
@@ -1509,9 +1707,9 @@ class App(ctk.CTk):
                   "scope_cancelled": "Cancelled", "scope_incomplete": "Some files failed",
                   "complete": "Download complete", "cancelled": "Download cancelled",
                   "incomplete": "Download incomplete"}
-        if self.downloader.cancelled and state in ("starting", "downloading", "paused", "retrying"):
+        if self.downloader.cancelled and state in ("starting", "downloading", "paused", "retrying", 'refreshing_reference'):
             state = "cancelling"
-        elif self.downloader.paused and state in ("starting", "downloading"):
+        elif self.downloader.paused and state in ("starting", "downloading", 'refreshing_reference'):
             state = "paused"
         name = details.get("filename", "")
         received = details.get("received", 0)
@@ -1537,6 +1735,7 @@ class App(ctk.CTk):
             combined = details.get("aggregate_speed", 0)
             if state in ("paused", "resuming", "cancelling", "rate_limited", "cancelled",
                          "complete", "incomplete", "scope_complete", "scope_cancelled", "scope_incomplete",
+                         'connection_lost', 'login_required',
                          'review', 'scope_review', 'review_choices',
                          "storage_full", "scope_storage_full"):
                 combined = 0
@@ -1551,6 +1750,7 @@ class App(ctk.CTk):
                  "Retrying failed files in their original locations..." if retry
                  else "Starting download for the selected channel/topic...")
         self.busy = True
+        self.reconnect_btn.configure(state='disabled')
         self.sync_reset_btn.configure(state="disabled")
         if not self._activity_visible or not self._activity_shown:
             self.toggle_activity()
@@ -1578,8 +1778,10 @@ class App(ctk.CTk):
             check.configure(state="disabled")
 
     def _finish_download_ui(self):
+        self._flush_download_updates()
         selected = self.selected_channel()
         self.busy = False
+        self.reconnect_btn.configure(state='normal' if not self._connecting else 'disabled')
         self.sync_reset_btn.configure(state="normal" if selected is not None else "disabled")
         self.progress.stop()
         self.progress.configure(mode="determinate")
@@ -1601,7 +1803,7 @@ class App(ctk.CTk):
         can_start = selected is not None and (not getattr(selected.entity, "forum", False)
             or any(var.get() for var, _check in self.topic_checks.values()))
         can_start = can_start and (not self.sender_filter.get() or self.sender_id is not None)
-        self.start_btn.configure(state="normal" if can_start else "disabled")
+        self.start_btn.configure(state="normal" if can_start and not self._needs_login else "disabled")
         self.pause_btn.configure(state="disabled", text="⏸ Pause")
         self.cancel_btn.configure(state="disabled")
         self._live_files = []
@@ -1612,12 +1814,12 @@ class App(ctk.CTk):
         self._refresh_download_rows()
 
     def retry_failed_downloads(self):
-        if self.busy or self.downloader is None or not self._failed_count:
+        if self.busy or self._connecting or self._needs_login or self.downloader is None or not self._failed_count:
             return
         self._run_recorded_ui()
 
     def resolve_selected_videos(self, action):
-        if self.busy or self.downloader is None:
+        if self.busy or self._connecting or self._needs_login or self.downloader is None:
             return
         keys = self._selected_review_keys()
         if not keys:
@@ -1638,12 +1840,12 @@ class App(ctk.CTk):
         totals = dict(downloaded=0, skipped=0)
         def transfer(details):
             totals.update(downloaded=details['downloaded'], skipped=details['skipped'])
-            self.after(0, self._render_transfer, details)
+            self._submit_transfer(details)
         async def run():
             try:
                 count = await self.downloader.skip_reviewed(keys, self.log, on_transfer=transfer)
                 self.after(0, lambda: self.progress_label.configure(text=f'Skipped {count} selected messages'))
-                self.after(0, self._render_transfer, dict(totals, state='review_choices'))
+                self._submit_transfer(dict(totals, state='review_choices'))
             except Exception as error:
                 self._show_download_failure(error, totals)
             finally:
@@ -1654,7 +1856,7 @@ class App(ctk.CTk):
 
     def _run_recorded_ui(self, review_keys=None):
         is_review = review_keys is not None
-        if self.busy or self.downloader is None:
+        if self.busy or self._connecting or self._needs_login or self.downloader is None:
             return
         raw_parallel = self.parallel_downloads.get()
         if raw_parallel not in PARALLEL_DOWNLOAD_VALUES:
@@ -1674,11 +1876,10 @@ class App(ctk.CTk):
         self.start_btn.configure(state="disabled")
         totals = {"downloaded": 0, "skipped": 0}
         def progress(count, skipped, _fraction):
-            self.after(0, lambda: self.progress_label.configure(
-                text=f"{action_name} · {count} downloaded · {skipped} skipped"))
-            self.after(0, lambda: self.progress.set(min((count + skipped) / retry_count, 1.0)))
+            self._submit_progress(f"{action_name} · {count} downloaded · {skipped} skipped",
+                                  (count + skipped) / retry_count)
         def transfer(details):
-            self.after(0, self._render_transfer, details)
+            self._submit_transfer(details)
         def done(count, skipped):
             totals.update(downloaded=count, skipped=skipped)
         def scope_done(channel, folder, count, skipped):
@@ -1697,7 +1898,7 @@ class App(ctk.CTk):
                     'Videos await review · Open Downloads' if result == 'review' else f'{action_name} {result}')))
                 if result == "complete":
                     self.after(0, lambda: self.progress.set(1))
-                self.after(0, self._render_transfer, dict(totals, state=result))
+                self._submit_transfer(dict(totals, state=result))
                 record_issue('download_finished', level='INFO' if result == 'complete' else 'WARNING',
                              result=result, **totals)
             except Exception as error:
@@ -1707,7 +1908,10 @@ class App(ctk.CTk):
         observe_future(asyncio.run_coroutine_threadsafe(run(), self.loop))
 
     def _show_download_failure(self, error, totals):
-        if isinstance(error, TopicFolderConflict):
+        if self._handle_connection_failure(error):
+            message = str(connection_failure(error))
+            state = 'login_required' if isinstance(connection_failure(error), LoginRequired) else 'connection_lost'
+        elif isinstance(error, TopicFolderConflict):
             record_issue('topic_folder_conflict', error)
             message = "Topic folder conflict · Check Activity"
             state = "failed"
@@ -1721,14 +1925,14 @@ class App(ctk.CTk):
             state = 'failed'
         else:
             record_issue('download_failed', error)
-            message = "Download failed · Check connection and local file permissions"
+            message = "Download stopped · Open diagnostics for the cause"
             state = "failed"
-        self.log(message + ". Unfinished sync was retained.")
+        self.log(f'{message} [{safe_error_label(error)}]. Unfinished sync was retained.')
         self.after(0, lambda: self.progress_label.configure(text=message))
-        self.after(0, self._render_transfer, dict(totals, state=state))
+        self._submit_transfer(dict(totals, state=state))
 
     def start_download(self):
-        if self.busy:
+        if self.busy or self._connecting or self._needs_login:
             return
         selected = self.selected_channel()
         if selected is None:
@@ -1807,10 +2011,7 @@ class App(ctk.CTk):
         totals = {"downloaded": 0, "skipped": 0}
 
         def on_progress(count, skipped, fraction):
-            self.after(0, lambda: self.progress_label.configure(
-                text=f"✅ {count} downloaded  |  ⏭ {skipped} skipped"
-            ))
-            self.after(0, lambda: self.progress.set(min(fraction, 1.0)))
+            self._submit_progress(f"✅ {count} downloaded  |  ⏭ {skipped} skipped", fraction)
 
         def on_transfer(details):
             details = details.copy()
@@ -1819,7 +2020,7 @@ class App(ctk.CTk):
             else:
                 details["downloaded"] += totals["downloaded"]
                 details["skipped"] += totals["skipped"]
-            self.after(0, self._render_transfer, details)
+            self._submit_transfer(details)
 
         async def run_download():
             try:
@@ -1856,28 +2057,23 @@ class App(ctk.CTk):
                     self.after(0, lambda: self.progress.set(1))
                 self.after(0, lambda: self.progress_label.configure(text=(
                     'Videos await review · Open Downloads' if status == 'review' else f'Download {status}')))
-                self.after(0, self._render_transfer, dict(totals, state=status))
+                self._submit_transfer(dict(totals, state=status))
                 record_issue('download_finished', level='INFO' if status == 'complete' else 'WARNING',
                              result=status, **totals)
             except TopicFolderConflict as error:
                 record_issue('topic_folder_conflict', error)
                 self.log("❌ Topic folder conflict. Check the destination for duplicate topic IDs or files blocking a topic folder.")
                 self.after(0, lambda: self.progress_label.configure(text="Topic folder conflict · Check Activity"))
-                self.after(0, self._render_transfer, dict(totals, state="failed"))
+                self._submit_transfer(dict(totals, state="failed"))
             except Exception as error:
                 if is_storage_full(error):
                     record_issue('download_storage_full', error)
                     message = storage_full_message(error.errno)
                     self.log(message + ". Free space before retrying; unfinished sync was retained.")
                     self.after(0, lambda text=message: self.progress_label.configure(text=text))
-                    self.after(0, self._render_transfer, dict(totals, state="storage_full"))
-                elif isinstance(error, CatalogError):
-                    self._show_download_failure(error, totals)
+                    self._submit_transfer(dict(totals, state="storage_full"))
                 else:
-                    record_issue('download_failed', error)
-                    self.log("❌ Download failed. Check connection and local file permissions.")
-                    self.after(0, lambda: self.progress_label.configure(text="Download failed"))
-                    self.after(0, self._render_transfer, dict(totals, state="failed"))
+                    self._show_download_failure(error, totals)
             finally:
                 self.after(0, self._finish_download_ui)
         observe_future(asyncio.run_coroutine_threadsafe(run_download(), self.loop))

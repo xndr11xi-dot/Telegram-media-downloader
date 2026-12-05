@@ -230,6 +230,14 @@ The table shows the latest 100 candidates; resolve rows to expose earlier ones.
 Unique videos can continue downloading while candidates await review. Held
 candidates count toward a Custom/Last file limit, so review does not broaden that
 scope. With post discussions enabled, the limit still counts parent posts.
+Candidates waiting for a matching in-flight video are queued separately from
+actual transfers. They do not occupy a parallel-download slot or block the scanner
+from finding independent files. A free slot is refilled as soon as eligible work
+is available, rather than waiting for the current batch to finish. Metadata waiting
+behind slow duplicates is bounded, and file limits, Telegram waits, pause/cancel
+and the end of a scope still apply.
+Waiting for a full download pool is iterative, so long-running transfers do not
+build recursive queue calls or exhaust Python's call stack.
 Unresolved candidates keep the affected sync checkpoint from advancing. Review
 actions themselves never advance sync; run the original scope again after making
 your choices to finish its sync safely.
@@ -248,6 +256,126 @@ reconsider a manually skipped message using a Custom/date scope or reset sync.
 Reset saved sync does not clear review choices. No existing duplicate files are
 automatically removed, and re-encoded videos with different IDs and sizes are
 not identified by these checks.
+
+## Expired media access references
+
+`FileReferenceExpiredError` means a photo/document's temporary Telegram media
+reference needs refreshing. It does not establish that the account login expired.
+The app refetches only the affected message from its original chat or discussion
+peer and retries with the fresh media reference. It verifies the message ID,
+media identity, topic/thread, sender/date/media filters, filename and known document
+size before using the refreshed message. Deleted, edited or out-of-scope media
+stays failed for review, and unfinished sync is retained.
+
+The existing five-attempt limit still applies, including repeated expiration or
+refresh failures. Telegram waits and cancellation remain effective. Normal
+successful files make no extra refresh requests, and refreshing does not scan
+older channel history or unrelated discussions. Partial bytes from an expired
+attempt are discarded before a fresh attempt is saved atomically. The Activity
+view may show **Refreshing media access**. Diagnostics use
+`media_reference_expired`, `media_reference_refreshed` and `media_refresh_rejected`
+without recording the actual reference bytes.
+
+If the app also reports **connection lost**, inspect the separate
+`telegram_connection_failed` entry: an expired media reference by itself is not
+classified as a disconnected client. Reconnect restores the connection; Retry
+failed only still fetches only listed failures, while a normal Start continues
+the selected topic scope and skips existing files. Reference-refresh guards and
+repeated-expiration limits are covered by synthetic photo/video and discussion
+tests. On macOS, rerun the affected small scope and check that any reference
+refresh occurs without an unnecessary login prompt and that final counts/files
+remain correct.
+
+## Recover a Telegram connection
+
+A stopped connection and an expired Telegram login have separate messages.
+If a connection fails, completed files remain saved and unfinished source/topic
+checkpoints stay unchanged. Use **Reconnect** in the window header, then Start
+the original scope again or Retry failed only for listed failures. Start also
+checks the connection automatically and repairs a client marked disconnected.
+Connection checks are cached briefly; no new checks run for each completed file.
+The client does not subscribe to live account updates: this app uses explicit
+channel/topic/history requests and manual code/password login. This avoids unused
+background update traffic without changing the selected download scope.
+Reconnect is unavailable during an active job; cancel or wait for it to stop first.
+
+If Telegram rejects the authorization, the app opens Show login and enables
+**Log in** again without a restart. It reuses the same account details held by
+the running client when the fields are blank. A confirmed-invalid authorization
+key is renewed only when you choose Log in; ordinary network failures do not
+reset valid sessions. Telegram may request a new code and a masked two-step
+verification password. Codes/passwords are not saved to preferences, connection
+details or diagnostic logs. Downloads, sync, failed/review records and private
+connection settings are retained. Switching accounts within the same running
+client is blocked so existing retry records cannot point at a different account.
+
+Explicit connection checks/reconnects time out after 30 seconds and can be retried.
+`InvalidBufferError` is handled as a shared transport failure, so the job drains
+its workers instead of independently retrying every affected file on the same
+connection. Diagnostics and the safe Activity error label include `transport_code`
+when Telethon supplies a recognized numeric code; packet payloads and raw error
+text are never copied. Code 429 indicates transport throttling: the app applies a
+conservative one-minute reconnect/login cooldown and suggests fewer parallel files.
+This interval is an application policy, not a server-provided retry duration.
+Premium lifts account media-download speed limits; transport throttling can still
+apply. If 429 recurs after the pause, allow a longer quiet period and test with
+two parallel downloads before increasing the setting again.
+Code 404 can concern a media-server key or packet state; it requests reconnection
+without automatically clearing account authorization. Unknown/malformed replies
+also use connection recovery. The code alone does not establish an account logout.
+Telegram's own in-flight transfer retries may take longer before reporting a
+connection failure. Cancel remains available while the initial connection check
+is waiting. Diagnostics record safe connection/authentication exception classes
+under `telegram_connection_failed` / `telegram_login_required`, without raw errors,
+phone numbers, session keys or credentials.
+
+For a macOS GUI check, start a small download scope, disconnect Wi-Fi temporarily,
+and check that Cancel remains responsive or wait for the connection-loss message.
+Restore Wi-Fi, click Reconnect, then Start/retry. A valid session should reconnect
+without another code, completed files should remain, and unfinished files should
+be recoverable without closing the app. Keep the same source, filters, date and
+scope for that retry. Verify that Reconnect is disabled during an active download
+and that the existing progress/CSV controls remain usable. Expired-session and
+two-step authentication paths are also covered by synthetic automated tests.
+
+## List exports and smooth download updates
+
+Click **Export…** beside **Channels & groups** to export all loaded channels and
+groups. Click **Export…** beside the selected source's heading to export all its
+loaded topics. Search text and checked selections do not restrict either list.
+Topic export is disabled until discovery succeeds, and regular channels have no
+topic list to export. Each export opens a Save dialog for a local UTF-8 CSV that
+works with Numbers or Excel. Rows contain full names, stable IDs and source type
+(channel export). No credentials, sessions or media are exported, and exporting
+does not fetch every source's topics.
+
+Downloaded-topic markers and their saved-date tracking are removed. File completion
+performs no saved-topic scans, marker-file reads/writes or topic-list redraws.
+Progress, transfer details and Activity log messages are batched for the UI about
+ten times per second, with final counts displayed when the run ends. The visible
+Activity log retains up to 5,000 lines; a burst exceeding its pending 1,000-message
+buffer shows an omission notice and retains the latest messages. Display batching
+does not alter media files, failed/review records or sync.
+
+### macOS queue, performance and export checks
+
+1. Use a temporary destination and set Parallel downloads to 5. Include repeated
+   videos, equal-size candidates and several different videos in a small test
+   scope. Active files should refill freed slots while review candidates stay in
+   Needs review; the active count must never exceed 5. A finite file limit can
+   legitimately leave fewer active files near its end.
+2. Pause/resume and cancel with a duplicate decision pending. No second copy should
+   start before the first copy is verified, completed files should remain, and
+   unfinished topic/discussion checkpoints should be retained. Re-run to recover.
+3. In a small test scope with many photos, keep Activity visible and move/resize
+   the window while files finish. Completions should not cause a topic-list redraw
+   or a one-second pause for each file. Counts should catch up smoothly and be
+   exact at run end. Compare the same scope/settings with Activity hidden too.
+4. Export channels/groups, then a forum's topics. Try with a search applied and
+   only one topic checked: the CSV should still include all loaded rows and full
+   names/IDs. Open it in Numbers/Excel to check Unicode names. Cancel another Save
+   dialog and confirm no file is created. Confirm topic export stays disabled
+   while loading, after an error, and for a regular channel.
 
 ### macOS duplicate-review checks
 
@@ -312,7 +440,12 @@ remembers the selection and locks it while a run is active. Parallelism is acros
 files, using the same Telegram connection and download quality. It does not split
 one file into multiple downloads or create extra sessions.
 
-The maximum is an application guard, not a published Telegram concurrency limit.
+The maximum is an application guard, not a promise of safe Telegram concurrency.
+Telegram's [download API](https://core.telegram.org/api/files) recommends separate
+small/large-file parallelism limits per data center, supplied through its client
+configuration. This app's selector is a global maximum and does not currently
+load those per-server settings automatically. Premium does not make that
+parallelism unlimited; use a lower value when transport throttling occurs.
 Higher values share the same bandwidth, CPU and destination drive and can lead
 to more Telegram-requested waits. Compare the combined speed at different values
 to choose a setting for your connection; a higher count does not ensure higher speed.
@@ -379,6 +512,14 @@ The Activity Log remains an on-screen record for the current run. Separate priva
 diagnostics are now started by `main.py` and persist errors across app restarts.
 Open **Activity → Log → Open diagnostics** to reveal the log folder in Finder
 (or the platform's file manager).
+
+Startup shows **Application build: ...** in Activity, with the same short code
+fingerprint in the `application_started` diagnostic entry's `source_revision`.
+It is computed once from runtime source files, without reading personal data or
+recording folder paths. This helps confirm which code was loaded after an update
+and restart. Inspect the newest `issues.log` for the current run; rotated backups
+can contain older failures. Unexpected download stops also show the sanitized
+exception type and OS error number in Activity, without raw exception messages.
 
 The files live under `.telegram-downloader/diagnostics/`, which is ignored by Git.
 `issues.log` rotates at 256 KiB, keeping three backups (`issues.log.1` through
