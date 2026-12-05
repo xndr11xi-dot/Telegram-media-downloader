@@ -65,6 +65,8 @@ def safe_error_label(error):
     label = fields.get('exception', 'Exception')
     if 'errno' in fields:
         label += f", errno {fields['errno']}"
+    if 'transport_code' in fields:
+        label += f", transport {fields['transport_code']}"
     return label
 
 
@@ -147,6 +149,13 @@ def _safe_record(event, error=None, tb=None, **details):
     if isinstance(error, BaseException):
         name = type(error).__name__
         entry['exception'] = name if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,79}', name) else 'Exception'
+        # Importing Telethon here would prevent early startup diagnostics when a
+        # dependency is missing. Restrict this field to known transport classes.
+        transport_error = (name == 'InvalidBufferError' and type(error).__module__ == 'telethon.errors.common'
+                           or name == 'TransportUnavailable' and type(error).__module__ == 'downloader')
+        code = getattr(error, 'code', None) if transport_error else None
+        if type(code) is int and 100 <= code <= 599:
+            entry['transport_code'] = code
         frames = []
         for frame, line in traceback.walk_tb(tb if tb is not None else error.__traceback__):
             name = Path(frame.f_code.co_filename).name

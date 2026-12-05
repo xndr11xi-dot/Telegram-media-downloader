@@ -39,6 +39,7 @@ DEFAULT_PARALLEL_DOWNLOADS = 2
 MAX_PARALLEL_DOWNLOADS = 16
 PARALLEL_DOWNLOAD_VALUES = tuple(str(number) for number in range(1, MAX_PARALLEL_DOWNLOADS + 1))
 CONNECTION_TIMEOUT = 30
+TRANSPORT_COOLDOWN = 60
 REFERENCE_ERRORS = (telegram_errors.FileReferenceExpiredError,
                     telegram_errors.FileReferenceInvalidError,
                     telegram_errors.FilerefUpgradeNeededError)
@@ -52,12 +53,26 @@ class ConnectionUnavailable(ConnectionError):
     pass
 
 
+class TransportUnavailable(ConnectionUnavailable):
+    def __init__(self, code=None):
+        self.code = code if type(code) is int and 100 <= code <= 599 else None
+        messages = {
+            429: 'Telegram limited connections · Wait one minute before reconnecting; try fewer parallel files',
+            404: 'Telegram rejected the media-server connection · Reconnect before retrying',
+            444: 'Telegram rejected the data-center connection · Reconnect before retrying',
+        }
+        super().__init__(messages.get(self.code,
+            'Telegram sent an invalid network response · Reconnect before retrying'))
+
+
 class LoginRequired(Exception):
     pass
 
 
 def connection_failure(error):
     """Classify transport/session failures without interpreting private error text."""
+    if isinstance(error, (telegram_errors.InvalidBufferError, TransportUnavailable)):
+        return TransportUnavailable(getattr(error, 'code', None))
     if isinstance(error, (LoginRequired, telegram_errors.UnauthorizedError,
                           telegram_errors.AuthKeyDuplicatedError)):
         return LoginRequired('Telegram login expired · Show login and log in again')
@@ -400,6 +415,7 @@ class TelegramDownloader:
             self._needs_reconnect = False
             self.login_required = False
             self._verified_at = 0.0
+            self._reconnect_after = 0.0
 
     def note_connection_failure(self, error):
         failure = connection_failure(error)
@@ -408,6 +424,8 @@ class TelegramDownloader:
             self._needs_reconnect = True
             self._verified_at = 0.0
             self.login_required = self.login_required or isinstance(failure, LoginRequired)
+            if isinstance(error, telegram_errors.InvalidBufferError) and failure.code == 429:
+                self._reconnect_after = max(self._reconnect_after, time.monotonic() + TRANSPORT_COOLDOWN)
             record_issue('telegram_login_required' if isinstance(failure, LoginRequired)
                          else 'telegram_connection_failed', error)
         return failure
@@ -415,6 +433,8 @@ class TelegramDownloader:
     async def ensure_connection(self, force=False, verify=False):
         self._connection_state()
         async with self._connection_lock:
+            if time.monotonic() < self._reconnect_after:
+                raise TransportUnavailable(429)
             if self.login_required:
                 raise LoginRequired('Telegram login expired · Show login and log in again')
             if (not force and not verify and not self._needs_reconnect and self.client.is_connected()
@@ -442,6 +462,8 @@ class TelegramDownloader:
         """Reuse the client/loop; renew only an authorization confirmed invalid."""
         self._connection_state()
         async with self._connection_lock:
+            if time.monotonic() < self._reconnect_after:
+                raise TransportUnavailable(429)
             async def prepare():
                 if self.login_required:
                     await self.client.disconnect()

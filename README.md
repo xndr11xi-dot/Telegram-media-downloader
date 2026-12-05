@@ -307,6 +307,16 @@ connection settings are retained. Switching accounts within the same running
 client is blocked so existing retry records cannot point at a different account.
 
 Explicit connection checks/reconnects time out after 30 seconds and can be retried.
+`InvalidBufferError` is handled as a shared transport failure, so the job drains
+its workers instead of independently retrying every affected file on the same
+connection. Diagnostics and the safe Activity error label include `transport_code`
+when Telethon supplies a recognized numeric code; packet payloads and raw error
+text are never copied. Code 429 indicates transport throttling: the app applies a
+conservative one-minute reconnect/login cooldown and suggests fewer parallel files.
+This interval is an application policy, not a server-provided retry duration.
+Code 404 can concern a media-server key or packet state; it requests reconnection
+without automatically clearing account authorization. Unknown/malformed replies
+also use connection recovery. The code alone does not establish an account logout.
 Telegram's own in-flight transfer retries may take longer before reporting a
 connection failure. Cancel remains available while the initial connection check
 is waiting. Diagnostics record safe connection/authentication exception classes
