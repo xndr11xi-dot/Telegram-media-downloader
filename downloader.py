@@ -39,6 +39,13 @@ DEFAULT_PARALLEL_DOWNLOADS = 2
 MAX_PARALLEL_DOWNLOADS = 16
 PARALLEL_DOWNLOAD_VALUES = tuple(str(number) for number in range(1, MAX_PARALLEL_DOWNLOADS + 1))
 CONNECTION_TIMEOUT = 30
+REFERENCE_ERRORS = (telegram_errors.FileReferenceExpiredError,
+                    telegram_errors.FileReferenceInvalidError,
+                    telegram_errors.FilerefUpgradeNeededError)
+
+
+class RefreshedMediaChanged(Exception):
+    pass
 
 
 class ConnectionUnavailable(ConnectionError):
@@ -279,6 +286,10 @@ def _video_info(message):
 
 
 def _failure_reason(error):
+    if isinstance(error, RefreshedMediaChanged):
+        return 'Message unavailable or media changed · Check original source'
+    if isinstance(error, REFERENCE_ERRORS):
+        return 'Media access reference still expired after refresh attempts'
     failure = connection_failure(error)
     if failure is not None:
         return str(failure)
@@ -1056,6 +1067,38 @@ class TelegramDownloader:
 
             succeeded = False
             last_error = None
+            needs_reference = False
+            original_size = getattr(getattr(message.media, 'document', None), 'size', None)
+
+            def refreshed_matches(fresh):
+                if (fresh is None or getattr(fresh, 'id', None) != retry_item.message_id
+                        or retry_item.media_id is None or _media_identity(fresh) != retry_item.media_id
+                        or not self.matches_filter(fresh, retry_item.media_filter)
+                        or media_filename(fresh) != retry_item.filename):
+                    return False
+                if retry_item.discussion is not None:
+                    group_id, root_id = retry_item.discussion
+                    reply = getattr(fresh, 'reply_to', None)
+                    root = getattr(reply, 'reply_to_top_id', None) or getattr(reply, 'reply_to_msg_id', None)
+                    if (getattr(fresh, 'chat_id', None) != utils.get_peer_id(PeerChannel(group_id))
+                            or root != root_id or fresh.id == root_id):
+                        return False
+                elif (getattr(fresh, 'chat_id', None) != retry_item.channel.id
+                      or not message_in_topic(fresh, retry_item.topic_id)):
+                    return False
+                if (retry_item.sender_id is not None
+                        and getattr(fresh, 'sender_id', None) != retry_item.sender_id):
+                    return False
+                if retry_item.cutoff_date is not None:
+                    day = message_day(fresh)
+                    if day is None or (retry_item.reverse and day < retry_item.cutoff_date) or (
+                            not retry_item.reverse and day > retry_item.cutoff_date):
+                        return False
+                if type(original_size) is int and original_size != getattr(
+                        getattr(getattr(fresh, 'media', None), 'document', None), 'size', None):
+                    return False
+                return True
+
             for attempt in range(5):
                 if not await ready():
                     break
@@ -1067,6 +1110,16 @@ class TelegramDownloader:
                     if not await ready():
                         raise _TransferCancelled()
                 try:
+                    if needs_reference:
+                        transfer.report('refreshing_reference', force=True)
+                        fresh = await self.client.get_messages(retry_item.peer, ids=retry_item.message_id)
+                        if not await ready():
+                            break
+                        if not refreshed_matches(fresh):
+                            raise RefreshedMediaChanged()
+                        message = fresh
+                        needs_reference = False
+                        record_issue('media_reference_refreshed', level='INFO', attempt=attempt + 1)
                     fd, temporary = tempfile.mkstemp(prefix=".telegram-", suffix=".part", dir=destination_folder)
                     with os.fdopen(fd, "wb") as output:
                         if on_transfer:
@@ -1088,6 +1141,19 @@ class TelegramDownloader:
                     count += 1
                     break
                 except _TransferCancelled:
+                    break
+                except REFERENCE_ERRORS as error:
+                    last_error = error
+                    needs_reference = True
+                    record_issue('media_reference_expired', error, level='WARNING', attempt=attempt + 1)
+                    if attempt < 4:
+                        on_log('Media access reference expired · Refreshing the original message before retrying.')
+                    else:
+                        on_log('Media access reference still expired after refresh attempts · File left in Failed files.')
+                except RefreshedMediaChanged as error:
+                    last_error = error
+                    record_issue('media_refresh_rejected', error, level='WARNING', attempt=attempt + 1)
+                    on_log('Original message unavailable, changed or outside its scope · File left in Failed files.')
                     break
                 except FloodWaitError as error:
                     last_error = error

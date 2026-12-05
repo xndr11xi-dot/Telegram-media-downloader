@@ -39,6 +39,7 @@ EVENTS = {
     'download_storage_full', 'partial_cleanup_failed', 'transfer_engine_ready', 'media_catalog_failed',
     'library_export_failed',
     'telegram_connection_failed', 'telegram_connection_ready', 'telegram_login_required',
+    'media_reference_expired', 'media_reference_refreshed', 'media_refresh_rejected',
 }
 _manager = None
 

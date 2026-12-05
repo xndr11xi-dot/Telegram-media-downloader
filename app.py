@@ -1587,6 +1587,7 @@ class App(ctk.CTk):
         self.downloads_table.heading('progress', text='Size (bytes)' if review_view else 'Progress')
         wanted = set()
         labels = {"starting": "Starting", "downloading": "Downloading", "paused": "Paused",
+            'refreshing_reference': 'Refreshing media access',
             "retrying": "Automatic retry", "rate_limited": "Waiting for Telegram", "cancelling": "Cancelling"}
         for item in items:
             key = item["file_id"]
@@ -1689,6 +1690,7 @@ class App(ctk.CTk):
         self._last_transfer.update(downloaded=downloaded, skipped=skipped)
         state = details.get("state", "scanning")
         states = {"scanning": "Scanning for matching media", "starting": "Starting file",
+                  'refreshing_reference': 'Refreshing media access',
                   "downloading": "Downloading", "paused": "Paused", "resuming": "Resuming",
                   "cancelling": "Cancelling", "skipping": "Already downloaded",
                   "retrying": "Retrying file", "failed": "Download failed",
@@ -1703,9 +1705,9 @@ class App(ctk.CTk):
                   "scope_cancelled": "Cancelled", "scope_incomplete": "Some files failed",
                   "complete": "Download complete", "cancelled": "Download cancelled",
                   "incomplete": "Download incomplete"}
-        if self.downloader.cancelled and state in ("starting", "downloading", "paused", "retrying"):
+        if self.downloader.cancelled and state in ("starting", "downloading", "paused", "retrying", 'refreshing_reference'):
             state = "cancelling"
-        elif self.downloader.paused and state in ("starting", "downloading"):
+        elif self.downloader.paused and state in ("starting", "downloading", 'refreshing_reference'):
             state = "paused"
         name = details.get("filename", "")
         received = details.get("received", 0)

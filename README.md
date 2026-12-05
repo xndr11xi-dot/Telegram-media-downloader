@@ -255,6 +255,35 @@ Reset saved sync does not clear review choices. No existing duplicate files are
 automatically removed, and re-encoded videos with different IDs and sizes are
 not identified by these checks.
 
+## Expired media access references
+
+`FileReferenceExpiredError` means a photo/document's temporary Telegram media
+reference needs refreshing. It does not establish that the account login expired.
+The app refetches only the affected message from its original chat or discussion
+peer and retries with the fresh media reference. It verifies the message ID,
+media identity, topic/thread, sender/date/media filters, filename and known document
+size before using the refreshed message. Deleted, edited or out-of-scope media
+stays failed for review, and unfinished sync is retained.
+
+The existing five-attempt limit still applies, including repeated expiration or
+refresh failures. Telegram waits and cancellation remain effective. Normal
+successful files make no extra refresh requests, and refreshing does not scan
+older channel history or unrelated discussions. Partial bytes from an expired
+attempt are discarded before a fresh attempt is saved atomically. The Activity
+view may show **Refreshing media access**. Diagnostics use
+`media_reference_expired`, `media_reference_refreshed` and `media_refresh_rejected`
+without recording the actual reference bytes.
+
+If the app also reports **connection lost**, inspect the separate
+`telegram_connection_failed` entry: an expired media reference by itself is not
+classified as a disconnected client. Reconnect restores the connection; Retry
+failed only still fetches only listed failures, while a normal Start continues
+the selected topic scope and skips existing files. Reference-refresh guards and
+repeated-expiration limits are covered by synthetic photo/video and discussion
+tests. On macOS, rerun the affected small scope and check that any reference
+refresh occurs without an unnecessary login prompt and that final counts/files
+remain correct.
+
 ## Recover a Telegram connection
 
 A stopped connection and an expired Telegram login have separate messages.
