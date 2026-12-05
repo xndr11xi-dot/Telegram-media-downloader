@@ -16,6 +16,8 @@ import sys
 import threading
 import traceback
 import uuid
+import hashlib
+from functools import lru_cache
 
 DIRECTORY = Path(__file__).resolve().parent / '.telegram-downloader' / 'diagnostics'
 MAX_BYTES = 256 * 1024
@@ -42,6 +44,28 @@ EVENTS = {
     'media_reference_expired', 'media_reference_refreshed', 'media_refresh_rejected',
 }
 _manager = None
+
+
+@lru_cache(maxsize=1)
+def source_revision():
+    """Fingerprint runtime source once at startup; never include local data or paths."""
+    digest = hashlib.sha256()
+    try:
+        for name in sorted(SOURCE_FILES):
+            digest.update(name.encode('ascii') + b'\0')
+            digest.update((Path(__file__).resolve().parent / name).read_bytes().replace(b'\r\n', b'\n'))
+            digest.update(b'\0')
+    except OSError:
+        return 'unavailable'
+    return digest.hexdigest()[:12]
+
+
+def safe_error_label(error):
+    fields = _safe_record('download_failed', error)
+    label = fields.get('exception', 'Exception')
+    if 'errno' in fields:
+        label += f", errno {fields['errno']}"
+    return label
 
 
 def _private_directory(directory):
@@ -221,6 +245,7 @@ class Diagnostics:
                          level=level if level in ('INFO', 'WARNING', 'ERROR') else 'ERROR',
                          run=self.run_id, schema=1)
             if entry['event'] == 'application_started':
+                entry['source_revision'] = source_revision()
                 entry['python'] = '.'.join(map(str, sys.version_info[:3]))
                 system = platform.system()
                 entry['system'] = system if system in ('Darwin', 'Linux', 'Windows') else 'Other'

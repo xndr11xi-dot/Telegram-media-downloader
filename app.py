@@ -19,7 +19,8 @@ from downloader import (
 from telethon.errors import SessionPasswordNeededError
 from telethon import utils
 from history import load_history, save_history
-from diagnostics import record_issue, observe_future, async_exception_handler, open_diagnostics_folder
+from diagnostics import (record_issue, observe_future, async_exception_handler, open_diagnostics_folder,
+                         source_revision, safe_error_label)
 from media_catalog import CatalogError
 from library import channel_rows, topic_rows, write_csv
 
@@ -91,6 +92,7 @@ class App(ctk.CTk):
         for entry in (self.custom_ext, self.custom_limit, self.cutoff_date):
             entry.bind("<KeyRelease>", self._queue_preferences, add="+")
         self.protocol("WM_DELETE_WINDOW", self._close_window)
+        self.log('Application build: ' + source_revision())
         self._ui_update_job = self.after(100, self._poll_download_updates)
 
     def _build(self):
@@ -1923,9 +1925,9 @@ class App(ctk.CTk):
             state = 'failed'
         else:
             record_issue('download_failed', error)
-            message = "Download failed · Check connection and local file permissions"
+            message = "Download stopped · Open diagnostics for the cause"
             state = "failed"
-        self.log(message + ". Unfinished sync was retained.")
+        self.log(f'{message} [{safe_error_label(error)}]. Unfinished sync was retained.')
         self.after(0, lambda: self.progress_label.configure(text=message))
         self._submit_transfer(dict(totals, state=state))
 
@@ -2070,13 +2072,8 @@ class App(ctk.CTk):
                     self.log(message + ". Free space before retrying; unfinished sync was retained.")
                     self.after(0, lambda text=message: self.progress_label.configure(text=text))
                     self._submit_transfer(dict(totals, state="storage_full"))
-                elif isinstance(error, CatalogError) or connection_failure(error) is not None:
-                    self._show_download_failure(error, totals)
                 else:
-                    record_issue('download_failed', error)
-                    self.log("❌ Download failed. Check connection and local file permissions.")
-                    self.after(0, lambda: self.progress_label.configure(text="Download failed"))
-                    self._submit_transfer(dict(totals, state="failed"))
+                    self._show_download_failure(error, totals)
             finally:
                 self.after(0, self._finish_download_ui)
         observe_future(asyncio.run_coroutine_threadsafe(run_download(), self.loop))

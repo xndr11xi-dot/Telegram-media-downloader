@@ -236,6 +236,8 @@ from finding independent files. A free slot is refilled as soon as eligible work
 is available, rather than waiting for the current batch to finish. Metadata waiting
 behind slow duplicates is bounded, and file limits, Telegram waits, pause/cancel
 and the end of a scope still apply.
+Waiting for a full download pool is iterative, so long-running transfers do not
+build recursive queue calls or exhaust Python's call stack.
 Unresolved candidates keep the affected sync checkpoint from advancing. Review
 actions themselves never advance sync; run the original scope again after making
 your choices to finish its sync safely.
@@ -489,6 +491,14 @@ The Activity Log remains an on-screen record for the current run. Separate priva
 diagnostics are now started by `main.py` and persist errors across app restarts.
 Open **Activity → Log → Open diagnostics** to reveal the log folder in Finder
 (or the platform's file manager).
+
+Startup shows **Application build: ...** in Activity, with the same short code
+fingerprint in the `application_started` diagnostic entry's `source_revision`.
+It is computed once from runtime source files, without reading personal data or
+recording folder paths. This helps confirm which code was loaded after an update
+and restart. Inspect the newest `issues.log` for the current run; rotated backups
+can contain older failures. Unexpected download stops also show the sanitized
+exception type and OS error number in Activity, without raw exception messages.
 
 The files live under `.telegram-downloader/diagnostics/`, which is ignored by Git.
 `issues.log` rotates at 256 KiB, keeping three backups (`issues.log.1` through

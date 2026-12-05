@@ -1245,73 +1245,73 @@ class TelegramDownloader:
                     thread["identity"] if thread is not None else None,
                     _media_identity(message), source, check_duplicate_videos,
                     info[1] if info is not None else 0)
-            if os.path.islink(destination):
-                raise ValueError("Download destination must not be a symbolic link")
-            legacy_destination = os.path.join(destination_folder, legacy_media_filename(message))
-            if destination in reserved or destination in deferred or os.path.isfile(destination) or (
-                legacy_destination != destination
-                and not os.path.islink(legacy_destination)
-                and os.path.isfile(legacy_destination)
-            ):
-                on_log(f"⏭ Already exists: {message.id}")
-                skipped += 1
-                if destination not in reserved and destination not in deferred:
-                    self._forget_failure(retry_item.key)
-                    self._forget_review(retry_item.key)
-                notify("skipping", filename=filename)
-                return True
-
             if not resuming:
                 await reap()
-            while not resuming and (pending or deferred) and (
-                    (file_limit and count + len(pending) + len(deferred) + len(held_reviews) >= file_limit)
-                    or len(deferred) >= lookahead):
-                await reap(wait=True)
-            if not await ready():
-                return False
-            if file_limit and count + len(held_reviews) >= file_limit:
-                return True
-            if info is not None:
-                catalog = video_catalog(destination_folder)
-                existing = catalog.exact(*info)
-                choice = catalog.choice(message.id, *info)
-                if existing is not None or choice == 'skip':
+            while True:
+                if os.path.islink(destination):
+                    raise ValueError("Download destination must not be a symbolic link")
+                legacy_destination = os.path.join(destination_folder, legacy_media_filename(message))
+                if destination in reserved or destination in deferred or os.path.isfile(destination) or (
+                    legacy_destination != destination
+                    and not os.path.islink(legacy_destination)
+                    and os.path.isfile(legacy_destination)
+                ):
+                    on_log(f"⏭ Already exists: {message.id}")
                     skipped += 1
-                    self._forget_failure(retry_item.key)
-                    if existing is not None:
-                        held_reviews.difference_update(self._resolve_review_copies(retry_item))
-                        on_log(f'Duplicate video skipped: message {message.id}; saved as {existing}.')
-                    else:
+                    if destination not in reserved and destination not in deferred:
+                        self._forget_failure(retry_item.key)
                         self._forget_review(retry_item.key)
-                        on_log(f'Message {message.id} skipped after your size review.')
-                    notify('skipping', filename=filename)
+                    notify("skipping", filename=filename)
                     return True
-                matches = catalog.same_size(info[1])
-                if matches and choice != 'download' and not retry_item.review_approved:
-                    held_reviews.add(retry_item.key)
-                    self._remember_review(retry_item, matches)
-                    self._forget_failure(retry_item.key)
-                    on_log(f'Video held for review: message {message.id}, {info[1]} bytes. Equal size does not prove duplicate content.')
-                    notify('needs_review', file_id=retry_item.key, filename=filename)
-                    return False
-                same_id = inflight_videos.get((destination_folder, *info))
-                approved = retry_item.review_approved or choice == 'download'
-                dependencies = ({same_id} if same_id is not None else
-                    set(inflight_sizes.get((destination_folder, info[1]), ())) if not approved else set())
-                if dependencies:
-                    # Resume this decision later. It uses no download slot and does not
-                    # block the scanner from finding independent files for idle slots.
-                    deferred[destination] = message, destination_folder, thread, retry_item, dependencies
-                    if thread is not None:
-                        thread['pending'] += 1
-                    return True
-            while not resuming and len(pending) >= parallel_downloads:
-                await reap(wait=True)
+
+                while not resuming and (pending or deferred) and (
+                        (file_limit and count + len(pending) + len(deferred) + len(held_reviews) >= file_limit)
+                        or len(deferred) >= lookahead):
+                    await reap(wait=True)
                 if not await ready():
                     return False
-                # A completed transfer may have supplied a new ID/size match.
+                if file_limit and count + len(held_reviews) >= file_limit:
+                    return True
                 if info is not None:
-                    return await process_media(message, destination_folder, thread, retry_item)
+                    catalog = video_catalog(destination_folder)
+                    existing = catalog.exact(*info)
+                    choice = catalog.choice(message.id, *info)
+                    if existing is not None or choice == 'skip':
+                        skipped += 1
+                        self._forget_failure(retry_item.key)
+                        if existing is not None:
+                            held_reviews.difference_update(self._resolve_review_copies(retry_item))
+                            on_log(f'Duplicate video skipped: message {message.id}; saved as {existing}.')
+                        else:
+                            self._forget_review(retry_item.key)
+                            on_log(f'Message {message.id} skipped after your size review.')
+                        notify('skipping', filename=filename)
+                        return True
+                    matches = catalog.same_size(info[1])
+                    if matches and choice != 'download' and not retry_item.review_approved:
+                        held_reviews.add(retry_item.key)
+                        self._remember_review(retry_item, matches)
+                        self._forget_failure(retry_item.key)
+                        on_log(f'Video held for review: message {message.id}, {info[1]} bytes. Equal size does not prove duplicate content.')
+                        notify('needs_review', file_id=retry_item.key, filename=filename)
+                        return False
+                    same_id = inflight_videos.get((destination_folder, *info))
+                    approved = retry_item.review_approved or choice == 'download'
+                    dependencies = ({same_id} if same_id is not None else
+                        set(inflight_sizes.get((destination_folder, info[1]), ())) if not approved else set())
+                    if dependencies:
+                        # Resume this decision later. It uses no download slot and does not
+                        # block the scanner from finding independent files for idle slots.
+                        deferred[destination] = message, destination_folder, thread, retry_item, dependencies
+                        if thread is not None:
+                            thread['pending'] += 1
+                        return True
+                if not resuming and len(pending) >= parallel_downloads:
+                    await reap(wait=True)
+                    # A poll can time out without freeing a slot. Recheck admission and
+                    # duplicate decisions iteratively, keeping the call stack bounded.
+                    continue
+                break
             reserved.add(destination)
             if thread is not None:
                 thread["pending"] += 1
