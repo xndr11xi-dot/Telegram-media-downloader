@@ -230,6 +230,12 @@ The table shows the latest 100 candidates; resolve rows to expose earlier ones.
 Unique videos can continue downloading while candidates await review. Held
 candidates count toward a Custom/Last file limit, so review does not broaden that
 scope. With post discussions enabled, the limit still counts parent posts.
+Candidates waiting for a matching in-flight video are queued separately from
+actual transfers. They do not occupy a parallel-download slot or block the scanner
+from finding independent files. A free slot is refilled as soon as eligible work
+is available, rather than waiting for the current batch to finish. Metadata waiting
+behind slow duplicates is bounded, and file limits, Telegram waits, pause/cancel
+and the end of a scope still apply.
 Unresolved candidates keep the affected sync checkpoint from advancing. Review
 actions themselves never advance sync; run the original scope again after making
 your choices to finish its sync safely.
@@ -248,6 +254,68 @@ reconsider a manually skipped message using a Custom/date scope or reset sync.
 Reset saved sync does not clear review choices. No existing duplicate files are
 automatically removed, and re-encoded videos with different IDs and sizes are
 not identified by these checks.
+
+## Saved topic markers and list exports
+
+Topics with saved media have a green **✓** and **Latest: YYYY-MM-DD UTC** in the
+topic checkbox list. Latest is the newest **message date** among successfully saved
+files, not the time the download ran or a sync checkpoint. Downloading older
+messages does not move the date backwards. Markers are independent of checkbox
+selection, media filters and sync resets; they mean media was downloaded before,
+not that every file in the topic is complete or still present. Pending review,
+failed and cancelled files do not earn markers. The regular-channel view shows
+the same information when available.
+
+New successful saves record their markers privately in
+`.telegram-downloader/library.local.json`, including when repeated-video checks
+are off and when retrying or downloading reviewed files. The file contains only
+source/topic IDs, the saved marker and message date; it is ignored by Git. Missing
+message dates show Date unavailable.
+
+For older downloads, selecting a source also checks its existing files under the
+current download destination in the background. It recognizes the app's numeric
+message filenames, named topic folders and legacy `topic_<id>` folders. Dated
+filenames provide a date; older undated names provide only a saved marker. This
+reads folder entries, without opening media, contacting Telegram, renaming folders
+or changing sync. Previously renamed/unrecognizable files or other destinations
+cannot supply historical dates automatically. Switching sources/paths while that
+check runs discards the outdated result.
+
+Click **Export…** beside **Channels & groups** to export all loaded channels and
+groups. Click **Export…** beside the selected source's heading to export all its
+loaded topics. Search text and checked selections do not restrict either list.
+Topic export is disabled until discovery succeeds, and regular channels have no
+topic list to export. Each export opens a Save dialog for a local UTF-8 CSV that
+works with Numbers or Excel. Rows contain full names, stable IDs, source type
+(channel export), and recorded saved markers/latest message dates. Existing-file
+inferences provide date-only values; newly recorded dates include UTC time.
+Channel rows summarize known saved activity across their topics. No credentials,
+sessions or media are exported, and exporting does not fetch every source's topics.
+
+### macOS queue, marker and export checks
+
+1. Use a temporary destination and set Parallel downloads to 5. Include repeated
+   videos, equal-size candidates and several different videos in a small test
+   scope. Active files should refill freed slots while review candidates stay in
+   Needs review; the active count must never exceed 5. Compare with an All/date
+   scope only when appropriate for the amount of media. A finite file limit can
+   legitimately leave fewer active files near its end.
+2. Pause/resume and cancel with a duplicate decision pending. No second copy should
+   start before the first copy is verified, completed files should remain, and
+   unfinished topic/discussion checkpoints should be retained. Re-run to recover.
+3. Download one small file from each of two topics, including with repeated-video
+   checks off. Each saved topic should gain ✓ and the message date. Download an
+   older file, restart, and confirm the newest date stays unchanged. A topic with
+   only failed/review-pending files should remain unmarked.
+4. Select a source with older app-created downloads in the current destination.
+   Recognizable topic folders should gain markers after the background check.
+   Search, change selections and resize wide/medium/narrow; saved markers should
+   remain independent of selections and full names should remain searchable.
+5. Export channels/groups, then a forum's topics. Try with a search applied and
+   only one topic checked: the CSV should still include all loaded rows, full
+   names/IDs and known saved dates. Open it in Numbers/Excel to check Unicode names.
+   Cancel another Save dialog and confirm no file is created. Confirm topic export
+   stays disabled while loading, after an error, and for a regular channel.
 
 ### macOS duplicate-review checks
 

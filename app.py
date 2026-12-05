@@ -18,6 +18,7 @@ from telethon import utils
 from history import load_history, save_history
 from diagnostics import record_issue, observe_future, async_exception_handler, open_diagnostics_folder
 from media_catalog import CatalogError
+from library import load_activity, activity_key, channel_rows, topic_rows, write_csv, scan_local_activity
 
 ctk.set_appearance_mode("system")
 ctk.set_default_color_theme("blue")
@@ -59,6 +60,11 @@ class App(ctk.CTk):
         self.topics = {}
         self.topic_generation = 0
         self.busy = False
+        try:
+            self._library_activity = load_activity()
+        except (OSError, ValueError) as error:
+            record_issue('library_load_failed', error)
+            self._library_activity = {}
         self._normal_close_requested = False
         self._pane_weights = [1.0, 1.0, 1.0]
         self._split_weights = [1.0, 1.0]
@@ -83,6 +89,7 @@ class App(ctk.CTk):
             variable.trace_add("write", self._queue_preferences)
         for entry in (self.custom_ext, self.custom_limit, self.cutoff_date):
             entry.bind("<KeyRelease>", self._queue_preferences, add="+")
+        self.folder_path.trace_add('write', self._queue_library_scan)
         self.protocol("WM_DELETE_WINDOW", self._close_window)
 
     def _build(self):
@@ -158,9 +165,14 @@ class App(ctk.CTk):
         self.channels_panel.grid_propagate(False)
         self.channels_panel.grid_columnconfigure(0, weight=1)
         self.channels_panel.grid_rowconfigure(2, weight=1)
-        ctk.CTkLabel(self.channels_panel, text="Channels & groups",
-                     font=ctk.CTkFont(size=14, weight="bold")).grid(
-                         row=0, column=0, sticky="w", padx=12, pady=(12, 6))
+        channel_heading = ctk.CTkFrame(self.channels_panel, fg_color='transparent')
+        channel_heading.grid(row=0, column=0, sticky='ew', padx=12, pady=(12, 6))
+        channel_heading.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(channel_heading, text="Channels & groups",
+                     font=ctk.CTkFont(size=14, weight="bold")).grid(row=0, column=0, sticky='w')
+        self.export_channels_btn = ctk.CTkButton(channel_heading, text='Export…', width=66,
+            state='disabled', command=lambda: self.export_library('channels'))
+        self.export_channels_btn.grid(row=0, column=1, sticky='e', padx=(4, 0))
         self.channel_var = ctk.StringVar()
         self.channel_search = ctk.CTkComboBox(self.channels_panel, width=200,
             values=[], state="disabled", command=self.choose_channel_from_dropdown)
@@ -184,9 +196,15 @@ class App(ctk.CTk):
         self.topics_panel.grid_rowconfigure(4, weight=1)
         self._source_title_full = "Your library"
         self._source_title_font = ctk.CTkFont(size=18, weight="bold")
-        self.source_title = ctk.CTkLabel(self.topics_panel, text=self._source_title_full, anchor="w",
+        source_heading = ctk.CTkFrame(self.topics_panel, fg_color='transparent')
+        source_heading.grid(row=0, column=0, sticky='ew', padx=18, pady=(16, 4))
+        source_heading.grid_columnconfigure(0, weight=1)
+        self.source_title = ctk.CTkLabel(source_heading, text=self._source_title_full, anchor="w",
                                         font=self._source_title_font, height=28, wraplength=0)
-        self.source_title.grid(row=0, column=0, sticky="ew", padx=18, pady=(16, 4))
+        self.source_title.grid(row=0, column=0, sticky="ew")
+        self.export_topics_btn = ctk.CTkButton(source_heading, text='Export…', width=66,
+            state='disabled', command=lambda: self.export_library('topics'))
+        self.export_topics_btn.grid(row=0, column=1, sticky='e', padx=(4, 0))
         self.topic_var = ctk.StringVar(value="Choose a channel or group to get started.")
         self.topic_status = ctk.CTkLabel(self.topics_panel, textvariable=self.topic_var,
                                         anchor="w", justify="left", wraplength=300)
@@ -214,6 +232,7 @@ class App(ctk.CTk):
         self.topic_count = ctk.CTkLabel(self.topics_panel, text="No topics selected", anchor="w",
                                        wraplength=300)
         self.topic_count.grid(row=5, column=0, sticky="ew", padx=18, pady=(4, 12))
+        self._topic_font = ctk.CTkFont(size=13)
 
         self.settings_panel = ctk.CTkScrollableFrame(self.workspace, width=300, fg_color=surface)
         settings = self.settings_panel
@@ -788,9 +807,11 @@ class App(ctk.CTk):
             _settings_width = topic_width
         self.channel_hint.configure(wraplength=max(200, channel_width - 36))
         self.source_title.configure(text=self._ellipsize(self._source_title_full,
-            max(100, topic_width - 40), self._source_title_font.measure), wraplength=0)
+            max(80, topic_width - 112), self._source_title_font.measure), wraplength=0)
         for label in (self.topic_status, self.topic_empty, self.topic_count):
             label.configure(wraplength=max(200, topic_width - 40))
+        self._topic_label_width = max(140, topic_width - 86)
+        self._refresh_topic_markers()
         for label in (self.discussions_hint, self.sender_status, self.parallel_hint,
                       self.duplicate_hint, self.settings_summary):
             label.configure(wraplength=max(200, _settings_width - 48))
@@ -1062,6 +1083,7 @@ class App(ctk.CTk):
             button.pack(fill="x", padx=4, pady=3)
             self.channel_buttons[channel.id] = button
         self.sync_reset_btn.configure(state="normal" if channels else "disabled")
+        self.export_channels_btn.configure(state='normal' if channels else 'disabled')
         self.discussions_toggle.configure(state="disabled")
         self.channel_search.configure(state="normal" if channels else "disabled",
             values=[f"{'📢' if c.is_channel else '👥'} {c.name} [{c.id}]" for c in channels])
@@ -1171,6 +1193,95 @@ class App(ctk.CTk):
                 text = "Ready to download" if ready else "Choose at least one topic"
             self.progress_label.configure(text=text)
 
+    def _refresh_topic_markers(self):
+        selected = self.selected_channel()
+        if selected is None:
+            return
+        measure = self._topic_font.measure
+        width = getattr(self, '_topic_label_width', 240)
+        for label, (_var, check) in self.topic_checks.items():
+            row = self._library_activity.get(activity_key(selected.id, self.topics[label]), {})
+            saved = row.get('saved', False)
+            title = self._ellipsize(label, width - (18 if saved else 0), measure)
+            text = ('✓ ' if saved else '') + title
+            if saved:
+                stamp = row.get('latest_message_utc')
+                detail = stamp[:10] + ' UTC' if stamp else 'Date unavailable'
+                text += '\nLatest: ' + detail
+            check.configure(text=text, height=48 if saved else 28, font=self._topic_font,
+                text_color=('#176346', '#8fdfbb') if saved else ('#26384c', '#e0eafa'))
+        if not getattr(selected.entity, 'forum', False):
+            row = self._library_activity.get(activity_key(selected.id), {})
+            text = 'The entire channel or group is selected.'
+            if row.get('saved'):
+                stamp = row.get('latest_message_utc')
+                text += '\n✓ Previously downloaded'
+                text += '\nLatest saved message: ' + (stamp[:16].replace('T', ' ') + ' UTC' if stamp else 'Date unavailable')
+            self.topic_empty.configure(text=text)
+
+    def _queue_library_scan(self, *_args):
+        job = getattr(self, '_library_scan_job', None)
+        if job is not None:
+            self.after_cancel(job)
+        self._library_scan_job = self.after(400, self._scan_saved_topics)
+
+    def _scan_saved_topics(self):
+        self._library_scan_job = None
+        selected = self.selected_channel()
+        if selected is None or self.loop is None or not self.folder_path.get().strip():
+            return
+        forum = bool(getattr(selected.entity, 'forum', False))
+        if forum and not self.topics:
+            return
+        root = self.folder_path.get()
+        folder = group_folder(root, selected.name, selected.id)
+        generation = self.topic_generation
+        self._library_scan_generation = getattr(self, '_library_scan_generation', 0) + 1
+        request = self._library_scan_generation
+        topic_ids = tuple(self.topics.values())
+        def apply(rows):
+            if (generation != self.topic_generation or root != self.folder_path.get()
+                    or request != self._library_scan_generation):
+                return
+            for key, row in rows.items():
+                previous = self._library_activity.get(key, {}).get('latest_message_utc')
+                stamp = row.get('latest_message_utc')
+                if previous is not None and (stamp is None or previous > stamp):
+                    row = dict(row, latest_message_utc=previous)
+                self._library_activity[key] = row
+            self._refresh_topic_markers()
+        async def scan():
+            try:
+                rows = await self.loop.run_in_executor(None, scan_local_activity, folder, selected.id, topic_ids, forum)
+                self.after(0, apply, rows)
+            except (OSError, ValueError) as error:
+                record_issue('library_load_failed', error)
+        observe_future(asyncio.run_coroutine_threadsafe(scan(), self.loop))
+
+    def export_library(self, kind):
+        selected = self.selected_channel()
+        if kind == 'channels':
+            rows = channel_rows(self.channels, self._library_activity)
+        elif kind == 'topics' and selected is not None:
+            rows = topic_rows(selected, self.topics, self._library_activity)
+        else:
+            return
+        if not rows:
+            self.progress_label.configure(text='Load a list before exporting')
+            return
+        path = filedialog.asksaveasfilename(parent=self, title='Export library list',
+            initialfile=f'telegram-{kind}.csv', defaultextension='.csv',
+            filetypes=[('CSV spreadsheet', '*.csv')])
+        if not path:
+            return
+        try:
+            write_csv(path, rows)
+        except (OSError, ValueError) as error:
+            record_issue('library_export_failed', error)
+            self.progress_label.configure(text='Could not export list · Check the destination')
+            return
+        self.progress_label.configure(text=f'Exported {len(rows)} {"channels / groups" if kind == "channels" else "topics"}')
+
     def select_topics(self, selected):
         if self.busy:
             return
@@ -1199,6 +1310,7 @@ class App(ctk.CTk):
         self.topic_generation += 1
         generation = self.topic_generation
         self.topics = {}
+        self.export_topics_btn.configure(state='disabled')
         for _var, check in self.topic_checks.values():
             check.destroy()
         self.topic_checks = {}
@@ -1231,6 +1343,8 @@ class App(ctk.CTk):
         if not getattr(selected.entity, "forum", False):
             self.topic_var.set("No topic required")
             self.topic_empty.configure(text="The entire channel or group is selected.")
+            self._refresh_topic_markers()
+            self._scan_saved_topics()
             self.start_btn.configure(state="normal")
             self.progress_label.configure(text="Ready · Entire channel or group selected")
             return
@@ -1263,12 +1377,15 @@ class App(ctk.CTk):
             self.topic_search.configure(state="normal", values=list(self.topics))
             self.select_topics_btn.configure(state="normal")
             self.clear_topics_btn.configure(state="normal")
-            self.topic_var.set("Choose one or more topics below.")
+            self.topic_var.set("Choose topics · ✓ Downloaded before\nLatest = saved message date (UTC)")
+            self.export_topics_btn.configure(state='normal')
             for label in self.topics:
                 var = ctk.BooleanVar(value=False)
                 check = ctk.CTkCheckBox(self.topic_list, text=label, variable=var, command=self.update_topic_count)
                 check.pack(anchor="w", fill="x", padx=6, pady=4)
                 self.topic_checks[label] = (var, check)
+            self._refresh_topic_markers()
+            self._scan_saved_topics()
             self.update_topic_count()
         observe_future(asyncio.run_coroutine_threadsafe(load(), self.loop))
 
@@ -1486,6 +1603,15 @@ class App(ctk.CTk):
         self.log("Cleared the failed-file list for this session. Saved files are unchanged.")
 
     def _render_transfer(self, details):
+        marker = details.get('library_activity')
+        if marker is not None:
+            key = activity_key(marker['channel_id'], marker['topic_id'])
+            previous = self._library_activity.get(key, {}).get('latest_message_utc')
+            stamp = marker['latest_message_utc']
+            if previous is not None and (stamp is None or previous > stamp):
+                stamp = previous
+            self._library_activity[key] = dict(saved=True, latest_message_utc=stamp)
+            self._refresh_topic_markers()
         if "files" in details or "failed_files" in details or 'review_files' in details:
             self._queue_download_rows(details)
         previous = self._last_transfer

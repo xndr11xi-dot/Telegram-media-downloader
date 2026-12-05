@@ -20,7 +20,7 @@ import uuid
 DIRECTORY = Path(__file__).resolve().parent / '.telegram-downloader' / 'diagnostics'
 MAX_BYTES = 256 * 1024
 BACKUP_COUNT = 3
-SOURCE_FILES = {'app.py', 'downloader.py', 'main.py', 'local_data.py', 'history.py', 'diagnostics.py', 'media_catalog.py'}
+SOURCE_FILES = {'app.py', 'downloader.py', 'main.py', 'local_data.py', 'history.py', 'diagnostics.py', 'media_catalog.py', 'library.py'}
 EVENTS = {
     'application_started', 'application_closed', 'application_exit_incomplete',
     'application_failed', 'application_interrupted', 'unclean_exit_detected',
@@ -37,6 +37,7 @@ EVENTS = {
     'download_finished', 'download_paused', 'download_resumed', 'download_cancelled',
     'diagnostics_open_failed', 'diagnostic_state_failed', 'unclassified_issue',
     'download_storage_full', 'partial_cleanup_failed', 'transfer_engine_ready', 'media_catalog_failed',
+    'library_load_failed', 'library_save_failed', 'library_export_failed',
 }
 _manager = None
 

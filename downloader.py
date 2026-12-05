@@ -30,6 +30,7 @@ from datetime import datetime, timedelta, timezone
 from local_data import read_json, write_json
 from diagnostics import record_issue
 from media_catalog import VideoCatalog, CatalogError
+from library import record_saved
 
 # ── Incremental sync ──
 SYNC_FILE = "sync_state.json"
@@ -662,6 +663,10 @@ class TelegramDownloader:
         skipped = 0
         last_skip_report = 0.0
         pending = set()
+        deferred = {}
+        draining_deferred = False
+        # Bound metadata held behind a slow duplicate, without occupying transfer slots.
+        lookahead = max(32, parallel_downloads * 8)
         reserved = set()
         held_reviews = set()
         inflight_videos = {}
@@ -807,14 +812,12 @@ class TelegramDownloader:
                 on_log("Could not save discussion sync. It can be retried without skipping unfinished files.")
 
         async def reap(wait=False):
-            nonlocal complete, had_failures
+            nonlocal complete, had_failures, draining_deferred
             if self.cancelled or storage_errno is not None:
                 for task in pending:
                     task.cancel()
-            if not pending:
-                return
             done = {task for task in pending if task.done()}
-            if wait and not done:
+            if wait and pending and not done:
                 done, _ = await asyncio.wait(pending, timeout=0.1,
                                              return_when=asyncio.FIRST_COMPLETED)
             for task in done:
@@ -828,6 +831,29 @@ class TelegramDownloader:
                     record_issue('worker_failed', error)
                     complete = False
                     on_log("A file could not be processed; unfinished sync was retained.")
+            if draining_deferred:
+                return
+            draining_deferred = True
+            try:
+                for destination, entry in tuple(deferred.items()):
+                    message, target, thread, item, dependencies = entry
+                    if not all(task.done() for task in dependencies):
+                        continue
+                    if len(pending) >= parallel_downloads and not self.cancelled and storage_errno is None:
+                        break
+                    del deferred[destination]
+                    try:
+                        accepted = await process_media(message, target, thread, item, resuming=True)
+                        if not accepted:
+                            complete = False
+                            if thread is not None:
+                                thread['complete'] = False
+                    finally:
+                        if thread is not None:
+                            thread['pending'] -= 1
+                            finish_thread(thread)
+            finally:
+                draining_deferred = False
 
         async def watch_cancel():
             # A timer keeps cancellation responsive even if a network read stalls.
@@ -885,8 +911,11 @@ class TelegramDownloader:
 
         async def transfer_media(message, destination_folder, filename, destination, retry_item):
             nonlocal count, cooldown_until
+            saved_marker = None
             def emit_file(state, **details):
                 details.update(file_id=retry_item.key, source=retry_item.source)
+                if state == 'file_complete' and saved_marker is not None:
+                    details['library_activity'] = saved_marker
                 if state in ("file_complete", "failed"):
                     active.pop(destination, None)
                 else:
@@ -961,6 +990,12 @@ class TelegramDownloader:
                             if not stop_for_storage(error):
                                 on_log("Could not remove an interrupted temporary file. Check destination permissions.")
             if succeeded:
+                try:
+                    saved_marker = record_saved(channel.id, topic_id, getattr(message, 'date', None))
+                except (OSError, ValueError) as error:
+                    record_issue('library_save_failed', error)
+                    if not stop_for_storage(error):
+                        on_log('File saved; its library marker could not be saved. Check local permissions.')
                 info = _video_info(message) if check_duplicate_videos else None
                 if info is not None:
                     try:
@@ -984,7 +1019,7 @@ class TelegramDownloader:
                     on_log(f"❌ Could not download message {message.id}; sync not advanced.")
             return succeeded
 
-        async def process_media(message, destination_folder, thread=None, retry_item=None):
+        async def process_media(message, destination_folder, thread=None, retry_item=None, resuming=False):
             nonlocal count, skipped
             if sender_id is not None and getattr(message, "sender_id", None) != sender_id:
                 return True
@@ -1021,31 +1056,24 @@ class TelegramDownloader:
             if os.path.islink(destination):
                 raise ValueError("Download destination must not be a symbolic link")
             legacy_destination = os.path.join(destination_folder, legacy_media_filename(message))
-            if destination in reserved or os.path.isfile(destination) or (
+            if destination in reserved or destination in deferred or os.path.isfile(destination) or (
                 legacy_destination != destination
                 and not os.path.islink(legacy_destination)
                 and os.path.isfile(legacy_destination)
             ):
                 on_log(f"⏭ Already exists: {message.id}")
                 skipped += 1
-                if destination not in reserved:
+                if destination not in reserved and destination not in deferred:
                     self._forget_failure(retry_item.key)
                     self._forget_review(retry_item.key)
                 notify("skipping", filename=filename)
                 return True
 
-            if info is not None:
-                catalog = video_catalog(destination_folder)
-                same_id = inflight_videos.get((destination_folder, *info))
-                approved = retry_item.review_approved or catalog.choice(message.id, *info) == 'download'
-                previous = ({same_id} if same_id is not None else
-                            set(inflight_sizes.get((destination_folder, info[1]), ())) if not approved else set())
-                if previous:
-                    # A pending transfer is not a saved copy. Wait for its outcome.
-                    await asyncio.gather(*previous, return_exceptions=True)
-            await reap()
-            while pending and (len(pending) >= parallel_downloads
-                               or (file_limit and count + len(pending) + len(held_reviews) >= file_limit)):
+            if not resuming:
+                await reap()
+            while not resuming and (pending or deferred) and (
+                    (file_limit and count + len(pending) + len(deferred) + len(held_reviews) >= file_limit)
+                    or len(deferred) >= lookahead):
                 await reap(wait=True)
             if not await ready():
                 return False
@@ -1074,6 +1102,24 @@ class TelegramDownloader:
                     on_log(f'Video held for review: message {message.id}, {info[1]} bytes. Equal size does not prove duplicate content.')
                     notify('needs_review', file_id=retry_item.key, filename=filename)
                     return False
+                same_id = inflight_videos.get((destination_folder, *info))
+                approved = retry_item.review_approved or choice == 'download'
+                dependencies = ({same_id} if same_id is not None else
+                    set(inflight_sizes.get((destination_folder, info[1]), ())) if not approved else set())
+                if dependencies:
+                    # Resume this decision later. It uses no download slot and does not
+                    # block the scanner from finding independent files for idle slots.
+                    deferred[destination] = message, destination_folder, thread, retry_item, dependencies
+                    if thread is not None:
+                        thread['pending'] += 1
+                    return True
+            while not resuming and len(pending) >= parallel_downloads:
+                await reap(wait=True)
+                if not await ready():
+                    return False
+                # A completed transfer may have supplied a new ID/size match.
+                if info is not None:
+                    return await process_media(message, destination_folder, thread, retry_item)
             reserved.add(destination)
             if thread is not None:
                 thread["pending"] += 1
@@ -1271,7 +1317,7 @@ class TelegramDownloader:
                 if storage_errno is None and not self.cancelled:
                     raise
                 complete = False
-            while pending:
+            while pending or deferred:
                 await reap(wait=True)
         except Exception as error:
             scan_error = error
@@ -1283,6 +1329,7 @@ class TelegramDownloader:
                 task.cancel()
             await asyncio.gather(watcher, scan_task, *pending, return_exceptions=True)
             pending.clear()
+            deferred.clear()
             for catalog in catalogs.values():
                 try:
                     catalog.close()
