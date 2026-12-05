@@ -37,7 +37,7 @@ EVENTS = {
     'download_finished', 'download_paused', 'download_resumed', 'download_cancelled',
     'diagnostics_open_failed', 'diagnostic_state_failed', 'unclassified_issue',
     'download_storage_full', 'partial_cleanup_failed', 'transfer_engine_ready', 'media_catalog_failed',
-    'library_load_failed', 'library_save_failed', 'library_export_failed',
+    'library_export_failed',
 }
 _manager = None
 

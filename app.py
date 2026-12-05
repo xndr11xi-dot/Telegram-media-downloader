@@ -4,6 +4,7 @@ import asyncio
 import threading
 import os
 import calendar
+from collections import deque
 from datetime import date, datetime, timezone
 from local_data import (
     read_json, write_json, load_connection_details, save_connection_details,
@@ -18,7 +19,7 @@ from telethon import utils
 from history import load_history, save_history
 from diagnostics import record_issue, observe_future, async_exception_handler, open_diagnostics_folder
 from media_catalog import CatalogError
-from library import load_activity, activity_key, channel_rows, topic_rows, write_csv, scan_local_activity
+from library import channel_rows, topic_rows, write_csv
 
 ctk.set_appearance_mode("system")
 ctk.set_default_color_theme("blue")
@@ -60,12 +61,8 @@ class App(ctk.CTk):
         self.topics = {}
         self.topic_generation = 0
         self.busy = False
-        try:
-            self._library_activity = load_activity()
-        except (OSError, ValueError) as error:
-            record_issue('library_load_failed', error)
-            self._library_activity = {}
         self._normal_close_requested = False
+        self._init_download_updates()
         self._pane_weights = [1.0, 1.0, 1.0]
         self._split_weights = [1.0, 1.0]
         self._divider_drag = None
@@ -89,8 +86,8 @@ class App(ctk.CTk):
             variable.trace_add("write", self._queue_preferences)
         for entry in (self.custom_ext, self.custom_limit, self.cutoff_date):
             entry.bind("<KeyRelease>", self._queue_preferences, add="+")
-        self.folder_path.trace_add('write', self._queue_library_scan)
         self.protocol("WM_DELETE_WINDOW", self._close_window)
+        self._ui_update_job = self.after(100, self._poll_download_updates)
 
     def _build(self):
         self.grid_columnconfigure(0, weight=1)
@@ -232,7 +229,6 @@ class App(ctk.CTk):
         self.topic_count = ctk.CTkLabel(self.topics_panel, text="No topics selected", anchor="w",
                                        wraplength=300)
         self.topic_count.grid(row=5, column=0, sticky="ew", padx=18, pady=(4, 12))
-        self._topic_font = ctk.CTkFont(size=13)
 
         self.settings_panel = ctk.CTkScrollableFrame(self.workspace, width=300, fg_color=surface)
         settings = self.settings_panel
@@ -596,6 +592,9 @@ class App(ctk.CTk):
             self.after_cancel(self._preferences_job)
         self._save_preferences()
         self._normal_close_requested = True
+        if self._ui_update_job is not None:
+            self.after_cancel(self._ui_update_job)
+        self._flush_download_updates()
         self.destroy()
 
     def open_date_picker(self):
@@ -810,8 +809,6 @@ class App(ctk.CTk):
             max(80, topic_width - 112), self._source_title_font.measure), wraplength=0)
         for label in (self.topic_status, self.topic_empty, self.topic_count):
             label.configure(wraplength=max(200, topic_width - 40))
-        self._topic_label_width = max(140, topic_width - 86)
-        self._refresh_topic_markers()
         for label in (self.discussions_hint, self.sender_status, self.parallel_hint,
                       self.duplicate_hint, self.settings_summary):
             label.configure(wraplength=max(200, _settings_width - 48))
@@ -961,8 +958,59 @@ class App(ctk.CTk):
         if folder:
             self.folder_path.set(folder)
 
+    def _init_download_updates(self):
+        self._ui_update_lock = threading.Lock()
+        self._pending_transfer = None
+        self._pending_progress = None
+        self._pending_logs = deque(maxlen=1000)
+        self._dropped_logs = 0
+        self._ui_update_job = None
+
     def log(self, msg):
-        self.after(0, self._log_safe, msg)
+        # Worker callbacks never call Tk. A main-thread timer drains these batches.
+        with self._ui_update_lock:
+            if len(self._pending_logs) == self._pending_logs.maxlen:
+                self._dropped_logs += 1
+            self._pending_logs.append(msg)
+
+    def _submit_transfer(self, details):
+        details = dict(details)
+        with self._ui_update_lock:
+            if details.get('state') == 'rate_update' and self._pending_transfer:
+                details['state'] = self._pending_transfer.get('state', 'rate_update')
+            self._pending_transfer = {**(self._pending_transfer or {}), **details}
+            if details.get('state') in ('complete', 'incomplete', 'cancelled', 'failed',
+                                        'review', 'storage_full', 'review_choices'):
+                self._pending_progress = None
+
+    def _submit_progress(self, text, fraction):
+        with self._ui_update_lock:
+            self._pending_progress = text, min(fraction, 1.0)
+
+    def _flush_download_updates(self):
+        with self._ui_update_lock:
+            transfer, progress = self._pending_transfer, self._pending_progress
+            logs, dropped = list(self._pending_logs), self._dropped_logs
+            self._pending_transfer = self._pending_progress = None
+            self._pending_logs.clear()
+            self._dropped_logs = 0
+        if transfer is not None:
+            self._render_transfer(transfer)
+        if progress is not None:
+            self.progress_label.configure(text=progress[0])
+            self.progress.set(progress[1])
+        if logs:
+            if dropped:
+                logs.insert(0, f'… {dropped} earlier activity messages omitted from this view.')
+            self._log_safe('\n'.join(logs))
+
+    def _poll_download_updates(self):
+        self._ui_update_job = None
+        try:
+            self._flush_download_updates()
+        finally:
+            if not self._normal_close_requested:
+                self._ui_update_job = self.after(100, self._poll_download_updates)
 
     def report_callback_exception(self, exc_type, error, tb):
         record_issue('ui_callback_failed', error, tb=tb)
@@ -982,6 +1030,9 @@ class App(ctk.CTk):
     def _log_safe(self, msg):
         self.log_box.configure(state="normal")
         self.log_box.insert("end", msg + "\n")
+        excess = int(self.log_box.index('end-1c').split('.')[0]) - 5000
+        if excess > 0:
+            self.log_box.delete('1.0', f'{excess + 1}.0')
         self.log_box.see("end")
         self.log_box.configure(state="disabled")
 
@@ -1193,77 +1244,12 @@ class App(ctk.CTk):
                 text = "Ready to download" if ready else "Choose at least one topic"
             self.progress_label.configure(text=text)
 
-    def _refresh_topic_markers(self):
-        selected = self.selected_channel()
-        if selected is None:
-            return
-        measure = self._topic_font.measure
-        width = getattr(self, '_topic_label_width', 240)
-        for label, (_var, check) in self.topic_checks.items():
-            row = self._library_activity.get(activity_key(selected.id, self.topics[label]), {})
-            saved = row.get('saved', False)
-            title = self._ellipsize(label, width - (18 if saved else 0), measure)
-            text = ('✓ ' if saved else '') + title
-            if saved:
-                stamp = row.get('latest_message_utc')
-                detail = stamp[:10] + ' UTC' if stamp else 'Date unavailable'
-                text += '\nLatest: ' + detail
-            check.configure(text=text, height=48 if saved else 28, font=self._topic_font,
-                text_color=('#176346', '#8fdfbb') if saved else ('#26384c', '#e0eafa'))
-        if not getattr(selected.entity, 'forum', False):
-            row = self._library_activity.get(activity_key(selected.id), {})
-            text = 'The entire channel or group is selected.'
-            if row.get('saved'):
-                stamp = row.get('latest_message_utc')
-                text += '\n✓ Previously downloaded'
-                text += '\nLatest saved message: ' + (stamp[:16].replace('T', ' ') + ' UTC' if stamp else 'Date unavailable')
-            self.topic_empty.configure(text=text)
-
-    def _queue_library_scan(self, *_args):
-        job = getattr(self, '_library_scan_job', None)
-        if job is not None:
-            self.after_cancel(job)
-        self._library_scan_job = self.after(400, self._scan_saved_topics)
-
-    def _scan_saved_topics(self):
-        self._library_scan_job = None
-        selected = self.selected_channel()
-        if selected is None or self.loop is None or not self.folder_path.get().strip():
-            return
-        forum = bool(getattr(selected.entity, 'forum', False))
-        if forum and not self.topics:
-            return
-        root = self.folder_path.get()
-        folder = group_folder(root, selected.name, selected.id)
-        generation = self.topic_generation
-        self._library_scan_generation = getattr(self, '_library_scan_generation', 0) + 1
-        request = self._library_scan_generation
-        topic_ids = tuple(self.topics.values())
-        def apply(rows):
-            if (generation != self.topic_generation or root != self.folder_path.get()
-                    or request != self._library_scan_generation):
-                return
-            for key, row in rows.items():
-                previous = self._library_activity.get(key, {}).get('latest_message_utc')
-                stamp = row.get('latest_message_utc')
-                if previous is not None and (stamp is None or previous > stamp):
-                    row = dict(row, latest_message_utc=previous)
-                self._library_activity[key] = row
-            self._refresh_topic_markers()
-        async def scan():
-            try:
-                rows = await self.loop.run_in_executor(None, scan_local_activity, folder, selected.id, topic_ids, forum)
-                self.after(0, apply, rows)
-            except (OSError, ValueError) as error:
-                record_issue('library_load_failed', error)
-        observe_future(asyncio.run_coroutine_threadsafe(scan(), self.loop))
-
     def export_library(self, kind):
         selected = self.selected_channel()
         if kind == 'channels':
-            rows = channel_rows(self.channels, self._library_activity)
+            rows = channel_rows(self.channels)
         elif kind == 'topics' and selected is not None:
-            rows = topic_rows(selected, self.topics, self._library_activity)
+            rows = topic_rows(selected, self.topics)
         else:
             return
         if not rows:
@@ -1343,8 +1329,6 @@ class App(ctk.CTk):
         if not getattr(selected.entity, "forum", False):
             self.topic_var.set("No topic required")
             self.topic_empty.configure(text="The entire channel or group is selected.")
-            self._refresh_topic_markers()
-            self._scan_saved_topics()
             self.start_btn.configure(state="normal")
             self.progress_label.configure(text="Ready · Entire channel or group selected")
             return
@@ -1377,15 +1361,13 @@ class App(ctk.CTk):
             self.topic_search.configure(state="normal", values=list(self.topics))
             self.select_topics_btn.configure(state="normal")
             self.clear_topics_btn.configure(state="normal")
-            self.topic_var.set("Choose topics · ✓ Downloaded before\nLatest = saved message date (UTC)")
+            self.topic_var.set("Choose one or more topics below.")
             self.export_topics_btn.configure(state='normal')
             for label in self.topics:
                 var = ctk.BooleanVar(value=False)
                 check = ctk.CTkCheckBox(self.topic_list, text=label, variable=var, command=self.update_topic_count)
                 check.pack(anchor="w", fill="x", padx=6, pady=4)
                 self.topic_checks[label] = (var, check)
-            self._refresh_topic_markers()
-            self._scan_saved_topics()
             self.update_topic_count()
         observe_future(asyncio.run_coroutine_threadsafe(load(), self.loop))
 
@@ -1603,15 +1585,6 @@ class App(ctk.CTk):
         self.log("Cleared the failed-file list for this session. Saved files are unchanged.")
 
     def _render_transfer(self, details):
-        marker = details.get('library_activity')
-        if marker is not None:
-            key = activity_key(marker['channel_id'], marker['topic_id'])
-            previous = self._library_activity.get(key, {}).get('latest_message_utc')
-            stamp = marker['latest_message_utc']
-            if previous is not None and (stamp is None or previous > stamp):
-                stamp = previous
-            self._library_activity[key] = dict(saved=True, latest_message_utc=stamp)
-            self._refresh_topic_markers()
         if "files" in details or "failed_files" in details or 'review_files' in details:
             self._queue_download_rows(details)
         previous = self._last_transfer
@@ -1704,6 +1677,7 @@ class App(ctk.CTk):
             check.configure(state="disabled")
 
     def _finish_download_ui(self):
+        self._flush_download_updates()
         selected = self.selected_channel()
         self.busy = False
         self.sync_reset_btn.configure(state="normal" if selected is not None else "disabled")
@@ -1764,12 +1738,12 @@ class App(ctk.CTk):
         totals = dict(downloaded=0, skipped=0)
         def transfer(details):
             totals.update(downloaded=details['downloaded'], skipped=details['skipped'])
-            self.after(0, self._render_transfer, details)
+            self._submit_transfer(details)
         async def run():
             try:
                 count = await self.downloader.skip_reviewed(keys, self.log, on_transfer=transfer)
                 self.after(0, lambda: self.progress_label.configure(text=f'Skipped {count} selected messages'))
-                self.after(0, self._render_transfer, dict(totals, state='review_choices'))
+                self._submit_transfer(dict(totals, state='review_choices'))
             except Exception as error:
                 self._show_download_failure(error, totals)
             finally:
@@ -1800,11 +1774,10 @@ class App(ctk.CTk):
         self.start_btn.configure(state="disabled")
         totals = {"downloaded": 0, "skipped": 0}
         def progress(count, skipped, _fraction):
-            self.after(0, lambda: self.progress_label.configure(
-                text=f"{action_name} · {count} downloaded · {skipped} skipped"))
-            self.after(0, lambda: self.progress.set(min((count + skipped) / retry_count, 1.0)))
+            self._submit_progress(f"{action_name} · {count} downloaded · {skipped} skipped",
+                                  (count + skipped) / retry_count)
         def transfer(details):
-            self.after(0, self._render_transfer, details)
+            self._submit_transfer(details)
         def done(count, skipped):
             totals.update(downloaded=count, skipped=skipped)
         def scope_done(channel, folder, count, skipped):
@@ -1823,7 +1796,7 @@ class App(ctk.CTk):
                     'Videos await review · Open Downloads' if result == 'review' else f'{action_name} {result}')))
                 if result == "complete":
                     self.after(0, lambda: self.progress.set(1))
-                self.after(0, self._render_transfer, dict(totals, state=result))
+                self._submit_transfer(dict(totals, state=result))
                 record_issue('download_finished', level='INFO' if result == 'complete' else 'WARNING',
                              result=result, **totals)
             except Exception as error:
@@ -1851,7 +1824,7 @@ class App(ctk.CTk):
             state = "failed"
         self.log(message + ". Unfinished sync was retained.")
         self.after(0, lambda: self.progress_label.configure(text=message))
-        self.after(0, self._render_transfer, dict(totals, state=state))
+        self._submit_transfer(dict(totals, state=state))
 
     def start_download(self):
         if self.busy:
@@ -1933,10 +1906,7 @@ class App(ctk.CTk):
         totals = {"downloaded": 0, "skipped": 0}
 
         def on_progress(count, skipped, fraction):
-            self.after(0, lambda: self.progress_label.configure(
-                text=f"✅ {count} downloaded  |  ⏭ {skipped} skipped"
-            ))
-            self.after(0, lambda: self.progress.set(min(fraction, 1.0)))
+            self._submit_progress(f"✅ {count} downloaded  |  ⏭ {skipped} skipped", fraction)
 
         def on_transfer(details):
             details = details.copy()
@@ -1945,7 +1915,7 @@ class App(ctk.CTk):
             else:
                 details["downloaded"] += totals["downloaded"]
                 details["skipped"] += totals["skipped"]
-            self.after(0, self._render_transfer, details)
+            self._submit_transfer(details)
 
         async def run_download():
             try:
@@ -1982,28 +1952,28 @@ class App(ctk.CTk):
                     self.after(0, lambda: self.progress.set(1))
                 self.after(0, lambda: self.progress_label.configure(text=(
                     'Videos await review · Open Downloads' if status == 'review' else f'Download {status}')))
-                self.after(0, self._render_transfer, dict(totals, state=status))
+                self._submit_transfer(dict(totals, state=status))
                 record_issue('download_finished', level='INFO' if status == 'complete' else 'WARNING',
                              result=status, **totals)
             except TopicFolderConflict as error:
                 record_issue('topic_folder_conflict', error)
                 self.log("❌ Topic folder conflict. Check the destination for duplicate topic IDs or files blocking a topic folder.")
                 self.after(0, lambda: self.progress_label.configure(text="Topic folder conflict · Check Activity"))
-                self.after(0, self._render_transfer, dict(totals, state="failed"))
+                self._submit_transfer(dict(totals, state="failed"))
             except Exception as error:
                 if is_storage_full(error):
                     record_issue('download_storage_full', error)
                     message = storage_full_message(error.errno)
                     self.log(message + ". Free space before retrying; unfinished sync was retained.")
                     self.after(0, lambda text=message: self.progress_label.configure(text=text))
-                    self.after(0, self._render_transfer, dict(totals, state="storage_full"))
+                    self._submit_transfer(dict(totals, state="storage_full"))
                 elif isinstance(error, CatalogError):
                     self._show_download_failure(error, totals)
                 else:
                     record_issue('download_failed', error)
                     self.log("❌ Download failed. Check connection and local file permissions.")
                     self.after(0, lambda: self.progress_label.configure(text="Download failed"))
-                    self.after(0, self._render_transfer, dict(totals, state="failed"))
+                    self._submit_transfer(dict(totals, state="failed"))
             finally:
                 self.after(0, self._finish_download_ui)
         observe_future(asyncio.run_coroutine_threadsafe(run_download(), self.loop))

@@ -30,7 +30,6 @@ from datetime import datetime, timedelta, timezone
 from local_data import read_json, write_json
 from diagnostics import record_issue
 from media_catalog import VideoCatalog, CatalogError
-from library import record_saved
 
 # ── Incremental sync ──
 SYNC_FILE = "sync_state.json"
@@ -911,11 +910,8 @@ class TelegramDownloader:
 
         async def transfer_media(message, destination_folder, filename, destination, retry_item):
             nonlocal count, cooldown_until
-            saved_marker = None
             def emit_file(state, **details):
                 details.update(file_id=retry_item.key, source=retry_item.source)
-                if state == 'file_complete' and saved_marker is not None:
-                    details['library_activity'] = saved_marker
                 if state in ("file_complete", "failed"):
                     active.pop(destination, None)
                 else:
@@ -990,12 +986,6 @@ class TelegramDownloader:
                             if not stop_for_storage(error):
                                 on_log("Could not remove an interrupted temporary file. Check destination permissions.")
             if succeeded:
-                try:
-                    saved_marker = record_saved(channel.id, topic_id, getattr(message, 'date', None))
-                except (OSError, ValueError) as error:
-                    record_issue('library_save_failed', error)
-                    if not stop_for_storage(error):
-                        on_log('File saved; its library marker could not be saved. Check local permissions.')
                 info = _video_info(message) if check_duplicate_videos else None
                 if info is not None:
                     try:
