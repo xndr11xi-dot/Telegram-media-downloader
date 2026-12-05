@@ -255,6 +255,42 @@ Reset saved sync does not clear review choices. No existing duplicate files are
 automatically removed, and re-encoded videos with different IDs and sizes are
 not identified by these checks.
 
+## Recover a Telegram connection
+
+A stopped connection and an expired Telegram login have separate messages.
+If a connection fails, completed files remain saved and unfinished source/topic
+checkpoints stay unchanged. Use **Reconnect** in the window header, then Start
+the original scope again or Retry failed only for listed failures. Start also
+checks the connection automatically and repairs a client marked disconnected.
+Connection checks are cached briefly; no new checks run for each completed file.
+Reconnect is unavailable during an active job; cancel or wait for it to stop first.
+
+If Telegram rejects the authorization, the app opens Show login and enables
+**Log in** again without a restart. It reuses the same account details held by
+the running client when the fields are blank. A confirmed-invalid authorization
+key is renewed only when you choose Log in; ordinary network failures do not
+reset valid sessions. Telegram may request a new code and a masked two-step
+verification password. Codes/passwords are not saved to preferences, connection
+details or diagnostic logs. Downloads, sync, failed/review records and private
+connection settings are retained. Switching accounts within the same running
+client is blocked so existing retry records cannot point at a different account.
+
+Explicit connection checks/reconnects time out after 30 seconds and can be retried.
+Telegram's own in-flight transfer retries may take longer before reporting a
+connection failure. Cancel remains available while the initial connection check
+is waiting. Diagnostics record safe connection/authentication exception classes
+under `telegram_connection_failed` / `telegram_login_required`, without raw errors,
+phone numbers, session keys or credentials.
+
+For a macOS GUI check, start a small download scope, disconnect Wi-Fi temporarily,
+and check that Cancel remains responsive or wait for the connection-loss message.
+Restore Wi-Fi, click Reconnect, then Start/retry. A valid session should reconnect
+without another code, completed files should remain, and unfinished files should
+be recoverable without closing the app. Keep the same source, filters, date and
+scope for that retry. Verify that Reconnect is disabled during an active download
+and that the existing progress/CSV controls remain usable. Expired-session and
+two-step authentication paths are also covered by synthetic automated tests.
+
 ## List exports and smooth download updates
 
 Click **Export…** beside **Channels & groups** to export all loaded channels and

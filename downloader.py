@@ -1,6 +1,8 @@
 from telethon import TelegramClient, utils
 from telethon.crypto import aes
 from telethon.errors import FloodWaitError
+from telethon import errors as telegram_errors
+from telethon.tl.functions.updates import GetStateRequest
 from telethon.tl.functions.messages import GetDiscussionMessageRequest
 try:
     # Telethon 1.45 / Telegram layer 214 moved forum discovery to messages.
@@ -36,6 +38,31 @@ SYNC_FILE = "sync_state.json"
 DEFAULT_PARALLEL_DOWNLOADS = 2
 MAX_PARALLEL_DOWNLOADS = 16
 PARALLEL_DOWNLOAD_VALUES = tuple(str(number) for number in range(1, MAX_PARALLEL_DOWNLOADS + 1))
+CONNECTION_TIMEOUT = 30
+
+
+class ConnectionUnavailable(ConnectionError):
+    pass
+
+
+class LoginRequired(Exception):
+    pass
+
+
+def connection_failure(error):
+    """Classify transport/session failures without interpreting private error text."""
+    if isinstance(error, (LoginRequired, telegram_errors.UnauthorizedError,
+                          telegram_errors.AuthKeyDuplicatedError)):
+        return LoginRequired('Telegram login expired · Show login and log in again')
+    network_codes = {getattr(errno, name, None) for name in (
+        'ECONNRESET', 'ECONNABORTED', 'ENOTCONN', 'ETIMEDOUT', 'EPIPE', 'ENETDOWN',
+        'ENETUNREACH', 'EHOSTUNREACH')}
+    network_codes.discard(None)
+    if (isinstance(error, (ConnectionError, asyncio.TimeoutError,
+                           telegram_errors.ReadCancelledError, telegram_errors.AuthKeyNotFound))
+            or isinstance(error, OSError) and error.errno in network_codes):
+        return ConnectionUnavailable('Telegram connection lost · Reconnect, then start again')
+    return None
 
 
 class TopicFolderConflict(FileExistsError):
@@ -252,6 +279,9 @@ def _video_info(message):
 
 
 def _failure_reason(error):
+    failure = connection_failure(error)
+    if failure is not None:
+        return str(failure)
     if is_storage_full(error):
         return "Storage full"
     if isinstance(error, PermissionError):
@@ -353,6 +383,83 @@ class _FileTransfer:
 
 
 class TelegramDownloader:
+    def _connection_state(self):
+        if not hasattr(self, '_connection_lock'):
+            self._connection_lock = asyncio.Lock()
+            self._needs_reconnect = False
+            self.login_required = False
+            self._verified_at = 0.0
+
+    def note_connection_failure(self, error):
+        failure = connection_failure(error)
+        if failure is not None:
+            self._connection_state()
+            self._needs_reconnect = True
+            self._verified_at = 0.0
+            self.login_required = self.login_required or isinstance(failure, LoginRequired)
+            record_issue('telegram_login_required' if isinstance(failure, LoginRequired)
+                         else 'telegram_connection_failed', error)
+        return failure
+
+    async def ensure_connection(self, force=False, verify=False):
+        self._connection_state()
+        async with self._connection_lock:
+            if self.login_required:
+                raise LoginRequired('Telegram login expired · Show login and log in again')
+            if (not force and not verify and not self._needs_reconnect and self.client.is_connected()
+                    and time.monotonic() - self._verified_at < 30):
+                return
+            async def probe():
+                if force or self._needs_reconnect:
+                    await self.client.disconnect()
+                if not self.client.is_connected():
+                    await self.client.connect()
+                # is_user_authorized() is cached by Telethon. This is a fresh RPC.
+                await self.client(GetStateRequest())
+            try:
+                await asyncio.wait_for(probe(), timeout=CONNECTION_TIMEOUT)
+            except Exception as error:
+                failure = self.note_connection_failure(error)
+                if failure is not None:
+                    raise failure from error
+                raise
+            self._needs_reconnect = False
+            self._verified_at = time.monotonic()
+            record_issue('telegram_connection_ready', level='INFO')
+
+    async def prepare_login(self):
+        """Reuse the client/loop; renew only an authorization confirmed invalid."""
+        self._connection_state()
+        async with self._connection_lock:
+            async def prepare():
+                if self.login_required:
+                    await self.client.disconnect()
+                    session = self.client.session
+                    # Public Session API; do not delete sessions or unrelated local state.
+                    session.auth_key = None
+                    session.save()
+                    self.client = self._make_client(session)
+                    self.login_required = False
+                elif self._needs_reconnect:
+                    await self.client.disconnect()
+                if not self.client.is_connected():
+                    await self.client.connect()
+                try:
+                    await self.client(GetStateRequest())
+                except telegram_errors.UnauthorizedError:
+                    return False
+                return True
+            try:
+                authorized = await asyncio.wait_for(prepare(), timeout=CONNECTION_TIMEOUT)
+            except Exception as error:
+                failure = self.note_connection_failure(error)
+                if failure is not None:
+                    raise failure from error
+                raise
+            self._needs_reconnect = False
+            self._verified_at = time.monotonic() if authorized else 0.0
+            return authorized
+
     def _reviews(self):
         if not hasattr(self, "_video_reviews"):
             self._video_reviews = {}
@@ -502,6 +609,7 @@ class TelegramDownloader:
 
     def __init__(self, api_id, api_hash, phone):
         self.phone = phone
+        self._api_id, self._api_hash = api_id, api_hash
         session_dir = ".telegram-downloader"
         if os.path.islink(session_dir):
             raise ValueError("Session directory must not be a symbolic link")
@@ -515,16 +623,19 @@ class TelegramDownloader:
         fd = os.open(session_path, os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
         os.close(fd)
         os.chmod(session_path, 0o600)
-        self.client = TelegramClient(
-            session_path, api_id, api_hash,
+        self.client = self._make_client(session_path)
+        self.paused = False
+        self.cancelled = False
+        self.otp_future = None
+
+    def _make_client(self, session):
+        return TelegramClient(
+            session, self._api_id, self._api_hash,
             request_retries=15,
             connection_retries=15,
             retry_delay=5,
             timeout=120
         )
-        self.paused = False
-        self.cancelled = False
-        self.otp_future = None
 
     async def connect(self, loop):
         await self.client.connect()
@@ -538,6 +649,7 @@ class TelegramDownloader:
         loop.call_soon_threadsafe(self.otp_future.set_result, code)
 
     async def get_channels(self):
+        await self.ensure_connection()
         channels = []
         async for dialog in self.client.iter_dialogs():
             if dialog.is_channel or dialog.is_group:
@@ -545,6 +657,7 @@ class TelegramDownloader:
         return channels
 
     async def get_topics(self, channel):
+        await self.ensure_connection()
         topics = {}
         seen_ids = set()
         offset_date = offset_id = offset_topic = 0
@@ -570,6 +683,7 @@ class TelegramDownloader:
         return sorted(topics.values(), key=lambda t: (t.id != 1, t.title.casefold(), t.id))
 
     async def find_senders(self, channel, query):
+        await self.ensure_connection()
         query = query.strip()
         if not query:
             return []
@@ -676,6 +790,7 @@ class TelegramDownloader:
         transfer_rate = _TransferRate()
         cooldown_until = 0.0
         storage_errno = None
+        connection_error = None
         scan_task = None
         self._failures()
         self._reviews()
@@ -689,6 +804,7 @@ class TelegramDownloader:
 
         def rate_blocked():
             return (self.paused or self.cancelled or storage_errno is not None
+                    or connection_error is not None
                     or time.monotonic() < cooldown_until)
 
         def received_bytes(size):
@@ -767,7 +883,7 @@ class TelegramDownloader:
             on_log("💬 Including discussions only for channel messages in this download scope.")
 
         async def ready():
-            while not self.cancelled and storage_errno is None:
+            while not self.cancelled and storage_errno is None and connection_error is None:
                 delay = cooldown_until - time.monotonic()
                 if not self.paused and delay <= 0:
                     return True
@@ -793,10 +909,29 @@ class TelegramDownloader:
                 notify('storage_full')
             return True
 
+        def stop_for_connection(error):
+            nonlocal connection_error, complete
+            failure = self.note_connection_failure(error)
+            if failure is None:
+                return False
+            if connection_error is None:
+                connection_error = failure
+                complete = False
+                current = asyncio.current_task()
+                for task in pending:
+                    if task is not current:
+                        task.cancel()
+                if scan_task is not None and scan_task is not current:
+                    scan_task.cancel()
+                on_log(str(failure) + '. Completed files are safe; unfinished sync was retained.')
+                notify('login_required' if isinstance(failure, LoginRequired) else 'connection_lost')
+            return True
+
         def finish_thread(thread):
             nonlocal complete, had_failures
             if (not thread["enumerated"] or thread["pending"] or thread["saved"]
-                    or not thread["complete"] or self.cancelled or storage_errno is not None or not use_checkpoint):
+                    or not thread["complete"] or self.cancelled or storage_errno is not None
+                    or connection_error is not None or not use_checkpoint):
                 return
             try:
                 save_last_id(channel.id, thread["high"], None, media_filter,
@@ -812,7 +947,7 @@ class TelegramDownloader:
 
         async def reap(wait=False):
             nonlocal complete, had_failures, draining_deferred
-            if self.cancelled or storage_errno is not None:
+            if self.cancelled or storage_errno is not None or connection_error is not None:
                 for task in pending:
                     task.cancel()
             done = {task for task in pending if task.done()}
@@ -838,7 +973,8 @@ class TelegramDownloader:
                     message, target, thread, item, dependencies = entry
                     if not all(task.done() for task in dependencies):
                         continue
-                    if len(pending) >= parallel_downloads and not self.cancelled and storage_errno is None:
+                    if (len(pending) >= parallel_downloads and not self.cancelled
+                            and storage_errno is None and connection_error is None):
                         break
                     del deferred[destination]
                     try:
@@ -860,7 +996,7 @@ class TelegramDownloader:
             last_rate_report = time.monotonic()
             report_rate = on_transfer is not None
             while True:
-                if self.cancelled or storage_errno is not None:
+                if self.cancelled or storage_errno is not None or connection_error is not None:
                     for task in pending:
                         task.cancel()
                     if scan_task is not None and not scan_task.done():
@@ -966,7 +1102,7 @@ class TelegramDownloader:
                         break
                 except Exception as error:
                     last_error = error
-                    if stop_for_storage(error):
+                    if stop_for_storage(error) or stop_for_connection(error):
                         break
                     record_issue('media_download_failed', error, attempt=attempt + 1,
                                  level='WARNING' if attempt < 4 else 'ERROR')
@@ -1005,7 +1141,7 @@ class TelegramDownloader:
                 self._remember_failure(retry_item, _failure_reason(last_error),
                     received=transfer.received, total=transfer.total, attempt=transfer.attempt)
                 transfer.report("failed", force=True)
-                if storage_errno is None:
+                if storage_errno is None and connection_error is None:
                     on_log(f"❌ Could not download message {message.id}; sync not advanced.")
             return succeeded
 
@@ -1123,6 +1259,7 @@ class TelegramDownloader:
 
         async def scan_retries():
             nonlocal complete, cooldown_until, had_failures
+            await self.ensure_connection()
             for item in recorded_items:
                 if not await ready():
                     complete = False
@@ -1143,6 +1280,8 @@ class TelegramDownloader:
                         if not await ready():
                             break
                     except Exception as error:
+                        if stop_for_connection(error):
+                            return
                         record_issue('media_download_failed', error, attempt=attempt + 1)
                         if stop_for_storage(error):
                             return
@@ -1188,6 +1327,7 @@ class TelegramDownloader:
 
         async def scan():
             nonlocal complete, high_id, had_failures
+            await self.ensure_connection()
             # Discussion reads use the same parent window as this run. All mode resumes
             # from the channel checkpoint instead of revisiting older channel history.
             scope = {"reply_to": topic_id} if forum and topic_id != 1 else {}
@@ -1284,6 +1424,8 @@ class TelegramDownloader:
                     had_failures = True
                     if isinstance(error, CatalogError):
                         raise
+                    if stop_for_connection(error):
+                        return
                     record_issue('discussion_load_failed', error)
                     if thread is not None:
                         thread["complete"] = False
@@ -1304,13 +1446,14 @@ class TelegramDownloader:
             try:
                 await scan_task
             except asyncio.CancelledError:
-                if storage_errno is None and not self.cancelled:
+                if storage_errno is None and connection_error is None and not self.cancelled:
                     raise
                 complete = False
             while pending or deferred:
                 await reap(wait=True)
         except Exception as error:
-            scan_error = error
+            if not stop_for_connection(error):
+                scan_error = error
         finally:
             watcher.cancel()
             if not scan_task.done():
@@ -1325,6 +1468,15 @@ class TelegramDownloader:
                     catalog.close()
                 except Exception as error:
                     record_issue('media_catalog_failed', error)
+
+        if connection_error is not None:
+            for callback in (lambda: on_done(count, skipped), lambda: notify(
+                    'login_required' if isinstance(connection_error, LoginRequired) else 'connection_lost')):
+                try:
+                    callback()
+                except Exception as error:
+                    record_issue('download_failed', error)
+            raise connection_error
 
         if scan_error is not None:
             # A catalog/scan error must not hide files committed before it occurred.

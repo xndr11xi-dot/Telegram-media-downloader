@@ -38,6 +38,7 @@ EVENTS = {
     'diagnostics_open_failed', 'diagnostic_state_failed', 'unclassified_issue',
     'download_storage_full', 'partial_cleanup_failed', 'transfer_engine_ready', 'media_catalog_failed',
     'library_export_failed',
+    'telegram_connection_failed', 'telegram_connection_ready', 'telegram_login_required',
 }
 _manager = None
 

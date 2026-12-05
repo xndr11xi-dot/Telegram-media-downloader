@@ -1,5 +1,5 @@
 import customtkinter as ctk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 import asyncio
 import threading
 import os
@@ -14,7 +14,9 @@ from downloader import (
     TelegramDownloader, group_folder, topic_folder, TopicFolderConflict, reset_channel_sync,
     is_storage_full, storage_full_message,
     DEFAULT_PARALLEL_DOWNLOADS, MAX_PARALLEL_DOWNLOADS, PARALLEL_DOWNLOAD_VALUES,
+    ConnectionUnavailable, LoginRequired, connection_failure,
 )
+from telethon.errors import SessionPasswordNeededError
 from telethon import utils
 from history import load_history, save_history
 from diagnostics import record_issue, observe_future, async_exception_handler, open_diagnostics_folder
@@ -61,6 +63,8 @@ class App(ctk.CTk):
         self.topics = {}
         self.topic_generation = 0
         self.busy = False
+        self._connecting = False
+        self._needs_login = False
         self._normal_close_requested = False
         self._init_download_updates()
         self._pane_weights = [1.0, 1.0, 1.0]
@@ -105,6 +109,9 @@ class App(ctk.CTk):
         self.account_toggle = ctk.CTkButton(heading, text="Hide login", width=100,
                                           command=self.toggle_account)
         self.account_toggle.pack(side="right")
+        self.reconnect_btn = ctk.CTkButton(heading, text='Reconnect', width=90,
+            state='disabled', command=self.reconnect)
+        self.reconnect_btn.pack(side='right', padx=(8, 0))
         ctk.CTkButton(heading, text="Reset layout", width=100,
                       command=self.reset_layout).pack(side="right", padx=8)
         self.account_fields = ctk.CTkFrame(account, fg_color="transparent")
@@ -979,7 +986,7 @@ class App(ctk.CTk):
             if details.get('state') == 'rate_update' and self._pending_transfer:
                 details['state'] = self._pending_transfer.get('state', 'rate_update')
             self._pending_transfer = {**(self._pending_transfer or {}), **details}
-            if details.get('state') in ('complete', 'incomplete', 'cancelled', 'failed',
+            if details.get('state') in ('complete', 'incomplete', 'cancelled', 'failed', 'connection_lost', 'login_required',
                                         'review', 'storage_full', 'review_choices'):
                 self._pending_progress = None
 
@@ -1049,50 +1056,70 @@ class App(ctk.CTk):
         self.history_box.configure(state="disabled")
 
     def login(self):
+        if self.busy or self._connecting:
+            return
         api_id   = self.api_id.get().strip()
         api_hash = self.api_hash.get().strip()
         phone    = self.phone.get().strip()
 
+        if self.downloader is not None:
+            original = (str(self.downloader._api_id), self.downloader._api_hash, self.downloader.phone)
+            if any(value and value != expected for value, expected in zip((api_id, api_hash, phone), original)):
+                self.log('Use the original account details to reconnect this app session.')
+                return
+            api_id, api_hash, phone = original
         if not api_id or not api_hash or not phone:
             self.log("❌ Please fill in API ID, API Hash and Phone first.")
             return
 
-        if self.downloader is not None:
-            self.log("Restart the app to retry login or switch accounts.")
-            return
         if not api_id.isdecimal() or int(api_id) <= 0:
             self.log("Enter a valid numeric API ID.")
             return
-        self.loop = asyncio.new_event_loop()
-        self.loop.set_exception_handler(async_exception_handler)
-        try:
-            self.downloader = TelegramDownloader(int(api_id), api_hash, phone)
-        except Exception as error:
-            record_issue('telegram_initialize_failed', error)
-            self.log("Could not initialize Telegram. Check local session permissions.")
-            self.loop.close()
-            self.loop = None
-            return
+        if self.downloader is None:
+            self.loop = asyncio.new_event_loop()
+            self.loop.set_exception_handler(async_exception_handler)
+            try:
+                self.downloader = TelegramDownloader(int(api_id), api_hash, phone)
+            except Exception as error:
+                record_issue('telegram_initialize_failed', error)
+                self.log("Could not initialize Telegram. Check local session permissions.")
+                self.loop.close()
+                self.loop = None
+                return
+            threading.Thread(target=self.loop.run_forever, daemon=True).start()
+        self._connecting = True
         self._login_credentials = (api_id, api_hash, phone)
         self.after(0, lambda: self.login_btn.configure(state="disabled"))
+        self.reconnect_btn.configure(state='disabled')
+        self.start_btn.configure(state='disabled')
         self.log("🔄 Connecting to Telegram...")
-        threading.Thread(target=self.loop.run_forever, daemon=True).start()
         observe_future(asyncio.run_coroutine_threadsafe(self._async_login(), self.loop))
 
     async def _async_login(self):
         try:
-            await self.downloader.client.connect()
-            if not await self.downloader.client.is_user_authorized():
+            if not await self.downloader.prepare_login():
                 await self.downloader.client.send_code_request(self.downloader.phone)
                 self.log("📱 OTP sent to your Telegram app! Enter it and click Submit OTP.")
                 self.downloader.otp_future = self.loop.create_future()
                 self.after(0, lambda: self.otp_btn.configure(state="normal"))
                 code = await self.downloader.otp_future
-                await self.downloader.client.sign_in(self.downloader.phone, code)
+                try:
+                    await self.downloader.client.sign_in(self.downloader.phone, code)
+                except SessionPasswordNeededError:
+                    password_future = self.loop.create_future()
+                    self.after(0, self._request_password, password_future)
+                    password = await password_future
+                    if password is None:
+                        self.log('Login cancelled. Click Log in to try again.')
+                        return
+                    await self.downloader.client.sign_in(password=password)
+                    password = None
+            await self.downloader.ensure_connection(verify=True)
 
             self.log("✅ Logged in successfully!")
             self.after(0, lambda: self.otp_btn.configure(state="disabled"))
             self.after(0, self._complete_authentication)
+            self.after(0, lambda: setattr(self, '_needs_login', False))
 
             channels = await self.downloader.get_channels()
             self.after(0, self._apply_channels, channels)
@@ -1100,13 +1127,76 @@ class App(ctk.CTk):
 
         except Exception as error:
             record_issue('login_failed', error)
-            self.log("❌ Login failed. Check credentials and account authentication settings.")
+            if is_storage_full(error):
+                self.log(storage_full_message(error.errno) + '. Free space before retrying login.')
+            elif not self._handle_connection_failure(error):
+                self.log("Login failed. Check the code/account details and local session permissions, then retry Log in.")
             self.after(0, lambda: self.login_btn.configure(state="normal"))
         finally:
+            self.after(0, self._finish_connection_ui)
             self.after(0, lambda: setattr(self, "_login_credentials", None))
             self.downloader.otp_future = None
             self.after(0, lambda: self.otp.delete(0, "end"))
             self.after(0, lambda: self.otp_btn.configure(state="disabled"))
+
+    def _request_password(self, future):
+        password = simpledialog.askstring('Telegram two-step verification',
+            'Enter your Telegram two-step verification password:', show='*', parent=self)
+        self.loop.call_soon_threadsafe(lambda: None if future.done() else future.set_result(password))
+
+    def _finish_connection_ui(self):
+        self._connecting = False
+        self.login_btn.configure(state='normal')
+        self.reconnect_btn.configure(state='normal' if self.downloader is not None and not self.busy else 'disabled')
+        selected = self.selected_channel()
+        ready = selected is not None and (not getattr(selected.entity, 'forum', False)
+            or any(var.get() for var, _check in self.topic_checks.values()))
+        ready = ready and (not self.sender_filter.get() or self.sender_id is not None)
+        self.start_btn.configure(state='normal' if ready and not self.busy and not self._needs_login else 'disabled')
+        self._refresh_download_rows()
+
+    def _connection_problem_ui(self, failure):
+        if isinstance(failure, LoginRequired):
+            self._needs_login = True
+            self.start_btn.configure(state='disabled')
+            if not self._account_visible:
+                self.toggle_account()
+        self.login_btn.configure(state='normal' if not self._connecting else 'disabled')
+        self.connection_status.configure(text=str(failure))
+        self.progress_label.configure(text=str(failure))
+
+    def _handle_connection_failure(self, error):
+        failure = connection_failure(error)
+        if failure is None:
+            return False
+        self.downloader.note_connection_failure(error)
+        self.log(str(failure))
+        self.after(0, self._connection_problem_ui, failure)
+        return True
+
+    def reconnect(self):
+        if self.busy or self._connecting or self.downloader is None:
+            return
+        self._connecting = True
+        self.reconnect_btn.configure(state='disabled')
+        self.login_btn.configure(state='disabled')
+        self.start_btn.configure(state='disabled')
+        self.progress_label.configure(text='Reconnecting to Telegram…')
+        async def run():
+            try:
+                await self.downloader.ensure_connection(force=True)
+                self.after(0, lambda: setattr(self, '_needs_login', False))
+                self.after(0, lambda: self.connection_status.configure(text='Connected to Telegram'))
+                self.after(0, lambda: self.progress_label.configure(text='Connected · Start or retry the previous scope'))
+                self.after(0, self._finish_download_ui)
+            except Exception as error:
+                if not self._handle_connection_failure(error):
+                    record_issue('telegram_connection_failed', error)
+                    self.log('Could not reconnect. Check your connection, then try Reconnect again.')
+                    self.after(0, lambda: self.progress_label.configure(text='Reconnect failed · Check connection and try again'))
+            finally:
+                self.after(0, self._finish_connection_ui)
+        observe_future(asyncio.run_coroutine_threadsafe(run(), self.loop))
 
     def submit_otp(self):
         code = self.otp.get().strip()
@@ -1236,6 +1326,7 @@ class App(ctk.CTk):
         selected = self.selected_channel()
         ready = bool(selected is not None and (count or not getattr(selected.entity, "forum", False)))
         ready = ready and (not self.sender_filter.get() or self.sender_id is not None)
+        ready = ready and not self._needs_login and not self._connecting
         self.start_btn.configure(state="normal" if ready and not self.busy else "disabled")
         if not self.busy:
             if self.sender_filter.get() and self.sender_id is None:
@@ -1342,6 +1433,7 @@ class App(ctk.CTk):
             except Exception as error:
                 record_issue('topic_load_failed', error)
                 self.after(0, apply_topics, [], True)
+                self._handle_connection_failure(error)
         def apply_topics(topics, error):
             if generation != self.topic_generation:
                 return
@@ -1437,6 +1529,7 @@ class App(ctk.CTk):
             except Exception as error:
                 record_issue('sender_lookup_failed', error)
                 self.after(0, apply, [], True)
+                self._handle_connection_failure(error)
         observe_future(asyncio.run_coroutine_threadsafe(lookup(), self.loop))
 
     def choose_sender(self, label):
@@ -1522,7 +1615,7 @@ class App(ctk.CTk):
         for key in set(self._download_row_values) - wanted:
             self.downloads_table.delete(key)
             del self._download_row_values[key]
-        enabled = not self.busy and self._failed_count > 0
+        enabled = not self.busy and not self._connecting and not self._needs_login and self._failed_count > 0
         self.retry_failed_btn.configure(state="normal" if enabled else "disabled",
                                        text=f"Retry failed only ({self._failed_count})" if self._failed_count else "Retry failed only")
         self.clear_failed_btn.configure(state="normal" if enabled else "disabled")
@@ -1572,7 +1665,7 @@ class App(ctk.CTk):
         return tuple(key for key in self.downloads_table.selection() if key in known)
 
     def _update_review_buttons(self):
-        enabled = not self.busy and bool(self._selected_review_keys())
+        enabled = not self.busy and not self._connecting and not self._needs_login and bool(self._selected_review_keys())
         for button in (self.review_download_btn, self.review_skip_btn):
             button.configure(state='normal' if enabled else 'disabled')
 
@@ -1600,6 +1693,8 @@ class App(ctk.CTk):
                   "cancelling": "Cancelling", "skipping": "Already downloaded",
                   "retrying": "Retrying file", "failed": "Download failed",
                   "rate_limited": "Waiting for Telegram",
+                  'connection_lost': 'Connection lost · Reconnect, then start again',
+                  'login_required': 'Telegram login expired · Show login and log in again',
                   'needs_review': 'Video held for size review', 'review': 'Videos awaiting review',
                   'scope_review': 'Videos awaiting review', 'review_choices': 'Review choices saved',
                   "storage_full": "Storage full · Free space or choose another drive",
@@ -1636,6 +1731,7 @@ class App(ctk.CTk):
             combined = details.get("aggregate_speed", 0)
             if state in ("paused", "resuming", "cancelling", "rate_limited", "cancelled",
                          "complete", "incomplete", "scope_complete", "scope_cancelled", "scope_incomplete",
+                         'connection_lost', 'login_required',
                          'review', 'scope_review', 'review_choices',
                          "storage_full", "scope_storage_full"):
                 combined = 0
@@ -1650,6 +1746,7 @@ class App(ctk.CTk):
                  "Retrying failed files in their original locations..." if retry
                  else "Starting download for the selected channel/topic...")
         self.busy = True
+        self.reconnect_btn.configure(state='disabled')
         self.sync_reset_btn.configure(state="disabled")
         if not self._activity_visible or not self._activity_shown:
             self.toggle_activity()
@@ -1680,6 +1777,7 @@ class App(ctk.CTk):
         self._flush_download_updates()
         selected = self.selected_channel()
         self.busy = False
+        self.reconnect_btn.configure(state='normal' if not self._connecting else 'disabled')
         self.sync_reset_btn.configure(state="normal" if selected is not None else "disabled")
         self.progress.stop()
         self.progress.configure(mode="determinate")
@@ -1701,7 +1799,7 @@ class App(ctk.CTk):
         can_start = selected is not None and (not getattr(selected.entity, "forum", False)
             or any(var.get() for var, _check in self.topic_checks.values()))
         can_start = can_start and (not self.sender_filter.get() or self.sender_id is not None)
-        self.start_btn.configure(state="normal" if can_start else "disabled")
+        self.start_btn.configure(state="normal" if can_start and not self._needs_login else "disabled")
         self.pause_btn.configure(state="disabled", text="⏸ Pause")
         self.cancel_btn.configure(state="disabled")
         self._live_files = []
@@ -1712,12 +1810,12 @@ class App(ctk.CTk):
         self._refresh_download_rows()
 
     def retry_failed_downloads(self):
-        if self.busy or self.downloader is None or not self._failed_count:
+        if self.busy or self._connecting or self._needs_login or self.downloader is None or not self._failed_count:
             return
         self._run_recorded_ui()
 
     def resolve_selected_videos(self, action):
-        if self.busy or self.downloader is None:
+        if self.busy or self._connecting or self._needs_login or self.downloader is None:
             return
         keys = self._selected_review_keys()
         if not keys:
@@ -1754,7 +1852,7 @@ class App(ctk.CTk):
 
     def _run_recorded_ui(self, review_keys=None):
         is_review = review_keys is not None
-        if self.busy or self.downloader is None:
+        if self.busy or self._connecting or self._needs_login or self.downloader is None:
             return
         raw_parallel = self.parallel_downloads.get()
         if raw_parallel not in PARALLEL_DOWNLOAD_VALUES:
@@ -1806,7 +1904,10 @@ class App(ctk.CTk):
         observe_future(asyncio.run_coroutine_threadsafe(run(), self.loop))
 
     def _show_download_failure(self, error, totals):
-        if isinstance(error, TopicFolderConflict):
+        if self._handle_connection_failure(error):
+            message = str(connection_failure(error))
+            state = 'login_required' if isinstance(connection_failure(error), LoginRequired) else 'connection_lost'
+        elif isinstance(error, TopicFolderConflict):
             record_issue('topic_folder_conflict', error)
             message = "Topic folder conflict · Check Activity"
             state = "failed"
@@ -1827,7 +1928,7 @@ class App(ctk.CTk):
         self._submit_transfer(dict(totals, state=state))
 
     def start_download(self):
-        if self.busy:
+        if self.busy or self._connecting or self._needs_login:
             return
         selected = self.selected_channel()
         if selected is None:
@@ -1967,7 +2068,7 @@ class App(ctk.CTk):
                     self.log(message + ". Free space before retrying; unfinished sync was retained.")
                     self.after(0, lambda text=message: self.progress_label.configure(text=text))
                     self._submit_transfer(dict(totals, state="storage_full"))
-                elif isinstance(error, CatalogError):
+                elif isinstance(error, CatalogError) or connection_failure(error) is not None:
                     self._show_download_failure(error, totals)
                 else:
                     record_issue('download_failed', error)
