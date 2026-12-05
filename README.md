@@ -294,6 +294,9 @@ checkpoints stay unchanged. Use **Reconnect** in the window header, then Start
 the original scope again or Retry failed only for listed failures. Start also
 checks the connection automatically and repairs a client marked disconnected.
 Connection checks are cached briefly; no new checks run for each completed file.
+The client does not subscribe to live account updates: this app uses explicit
+channel/topic/history requests and manual code/password login. This avoids unused
+background update traffic without changing the selected download scope.
 Reconnect is unavailable during an active job; cancel or wait for it to stop first.
 
 If Telegram rejects the authorization, the app opens Show login and enables
@@ -314,6 +317,9 @@ when Telethon supplies a recognized numeric code; packet payloads and raw error
 text are never copied. Code 429 indicates transport throttling: the app applies a
 conservative one-minute reconnect/login cooldown and suggests fewer parallel files.
 This interval is an application policy, not a server-provided retry duration.
+Premium lifts account media-download speed limits; transport throttling can still
+apply. If 429 recurs after the pause, allow a longer quiet period and test with
+two parallel downloads before increasing the setting again.
 Code 404 can concern a media-server key or packet state; it requests reconnection
 without automatically clearing account authorization. Unknown/malformed replies
 also use connection recovery. The code alone does not establish an account logout.
@@ -434,7 +440,12 @@ remembers the selection and locks it while a run is active. Parallelism is acros
 files, using the same Telegram connection and download quality. It does not split
 one file into multiple downloads or create extra sessions.
 
-The maximum is an application guard, not a published Telegram concurrency limit.
+The maximum is an application guard, not a promise of safe Telegram concurrency.
+Telegram's [download API](https://core.telegram.org/api/files) recommends separate
+small/large-file parallelism limits per data center, supplied through its client
+configuration. This app's selector is a global maximum and does not currently
+load those per-server settings automatically. Premium does not make that
+parallelism unlimited; use a lower value when transport throttling occurs.
 Higher values share the same bandwidth, CPU and destination drive and can lead
 to more Telegram-requested waits. Compare the combined speed at different values
 to choose a setting for your connection; a higher count does not ensure higher speed.

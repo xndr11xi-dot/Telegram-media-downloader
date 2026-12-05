@@ -667,7 +667,8 @@ class TelegramDownloader:
             request_retries=15,
             connection_retries=15,
             retry_delay=5,
-            timeout=120
+            timeout=120,
+            receive_updates=False,
         )
 
     async def connect(self, loop):
