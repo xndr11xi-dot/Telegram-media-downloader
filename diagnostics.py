@@ -16,11 +16,13 @@ import sys
 import threading
 import traceback
 import uuid
+import hashlib
+from functools import lru_cache
 
 DIRECTORY = Path(__file__).resolve().parent / '.telegram-downloader' / 'diagnostics'
 MAX_BYTES = 256 * 1024
 BACKUP_COUNT = 3
-SOURCE_FILES = {'app.py', 'downloader.py', 'main.py', 'local_data.py', 'history.py', 'diagnostics.py', 'media_catalog.py'}
+SOURCE_FILES = {'app.py', 'downloader.py', 'main.py', 'local_data.py', 'history.py', 'diagnostics.py', 'media_catalog.py', 'library.py'}
 EVENTS = {
     'application_started', 'application_closed', 'application_exit_incomplete',
     'application_failed', 'application_interrupted', 'unclean_exit_detected',
@@ -37,8 +39,35 @@ EVENTS = {
     'download_finished', 'download_paused', 'download_resumed', 'download_cancelled',
     'diagnostics_open_failed', 'diagnostic_state_failed', 'unclassified_issue',
     'download_storage_full', 'partial_cleanup_failed', 'transfer_engine_ready', 'media_catalog_failed',
+    'library_export_failed',
+    'telegram_connection_failed', 'telegram_connection_ready', 'telegram_login_required',
+    'media_reference_expired', 'media_reference_refreshed', 'media_refresh_rejected',
 }
 _manager = None
+
+
+@lru_cache(maxsize=1)
+def source_revision():
+    """Fingerprint runtime source once at startup; never include local data or paths."""
+    digest = hashlib.sha256()
+    try:
+        for name in sorted(SOURCE_FILES):
+            digest.update(name.encode('ascii') + b'\0')
+            digest.update((Path(__file__).resolve().parent / name).read_bytes().replace(b'\r\n', b'\n'))
+            digest.update(b'\0')
+    except OSError:
+        return 'unavailable'
+    return digest.hexdigest()[:12]
+
+
+def safe_error_label(error):
+    fields = _safe_record('download_failed', error)
+    label = fields.get('exception', 'Exception')
+    if 'errno' in fields:
+        label += f", errno {fields['errno']}"
+    if 'transport_code' in fields:
+        label += f", transport {fields['transport_code']}"
+    return label
 
 
 def _private_directory(directory):
@@ -120,6 +149,13 @@ def _safe_record(event, error=None, tb=None, **details):
     if isinstance(error, BaseException):
         name = type(error).__name__
         entry['exception'] = name if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,79}', name) else 'Exception'
+        # Importing Telethon here would prevent early startup diagnostics when a
+        # dependency is missing. Restrict this field to known transport classes.
+        transport_error = (name == 'InvalidBufferError' and type(error).__module__ == 'telethon.errors.common'
+                           or name == 'TransportUnavailable' and type(error).__module__ == 'downloader')
+        code = getattr(error, 'code', None) if transport_error else None
+        if type(code) is int and 100 <= code <= 599:
+            entry['transport_code'] = code
         frames = []
         for frame, line in traceback.walk_tb(tb if tb is not None else error.__traceback__):
             name = Path(frame.f_code.co_filename).name
@@ -218,6 +254,7 @@ class Diagnostics:
                          level=level if level in ('INFO', 'WARNING', 'ERROR') else 'ERROR',
                          run=self.run_id, schema=1)
             if entry['event'] == 'application_started':
+                entry['source_revision'] = source_revision()
                 entry['python'] = '.'.join(map(str, sys.version_info[:3]))
                 system = platform.system()
                 entry['system'] = system if system in ('Darwin', 'Linux', 'Windows') else 'Other'
